@@ -1,81 +1,21 @@
-"""
-evaluator.py  -  shared route decoder, simulator, constraint checker and cost
-function for the EV fleet routing project (Baselines, GA and MA all use this).
-
-Pipeline
-    chromosome  --split-->  routes (lists of customer IDs)
-                --simulate each vehicle (planned charging stops, repair
-                  stops, battery, time windows, capacity, degradation)-->
-                RouteResult per vehicle
-                --aggregate + penalties + normalised cost-->  EvalResult
-
-Chromosome
-    Part A  sequence      : customer IDs + (MAX_VEHICLES - 1) SEPARATOR markers
-    Part B  charge_before : {customer_id: gene}
-                            gene 0     -> no planned stop before this customer
-                            gene 1..N  -> visit station number `gene` right
-                                          before this customer
-                            (gene k is instance.stations[k-1], so 1..7 here)
-            charge_return : {customer_id: gene}, same values, but the stop
-                            happens on the way back to the depot and is ONLY
-                            used when that customer is the LAST one of its
-                            route (otherwise the gene is dormant). Needed
-                            because the depot is not a customer and has no
-                            charge_before gene of its own.
-
-Decoder rule
-    1. Execute the planned stop (if the gene is 1..N and the station is
-       reachable with the reserve; otherwise skip it and count the skip).
-    2. If the battery still cannot make the next leg (plus the lookahead), add
-       a REPAIR stop (smallest-detour usable station) and count it.
-    3. If even that is impossible -> unreachable_stop violation.
-
-Public API
-    Chromosome, SEPARATOR
-    random_chromosome(instance, rng, stop_probability)
-    chromosome_from_routes(routes, instance, charge_before=None, charge_return=None, encode_stops=True)
-    validate_chromosome(chromosome, instance)         -> list[str] of problems
-    mutate_charge_gene(chromosome, instance, rng, customer_id=None)
-    station_id_from_gene / gene_from_station_id / nearest_station_gene
-    decode(chromosome, instance)                      -> list[RouteResult]
-    evaluate(chromosome, instance, refs=None, ...)    -> EvalResult
-    evaluate_routes(routes, instance, charge_before=None, charge_return=None, refs=None, ...) -> EvalResult
-    check_route(route, instance, charge_before=None, charge_return=None, ...) -> RouteResult (.feasible)
-    RefValues, make_references(result), set_references(instance, refs)
-    get_evaluation_count(), reset_evaluation_count()
-"""
-
 import random
 from dataclasses import dataclass, field
 from typing import Dict, List, NamedTuple, Optional
 
 import config
 
-# ----------------------------------------------------------------------------
+
 # Constants
-# ----------------------------------------------------------------------------
 
 SEPARATOR = -1          # route separator inside Part A of the chromosome
 NO_STOP = 0             # charge_before gene value meaning "no planned stop"
 EPS = 1e-9              # floating point tolerance for all comparisons
 
 
-# ----------------------------------------------------------------------------
 # 1. Chromosome (two parts)
-# ----------------------------------------------------------------------------
 
 @dataclass
 class Chromosome:
-    """
-    Part A  sequence      : customer IDs + (MAX_VEHICLES - 1) SEPARATOR markers.
-    Part B  charge_before : {customer_id: gene}. 0 = no stop, k in 1..N = go to
-                            station k right before serving this customer.
-            charge_return : {customer_id: gene}. Same values; the stop is made on
-                            the way back to the depot and only when this
-                            customer is the last one of its route.
-            Both genes are keyed by customer so they travel with their
-            customer during crossover / mutation.
-    """
     sequence: List[int]
     charge_before: Dict[int, int]
     charge_return: Dict[int, int] = field(default_factory=dict)
@@ -100,13 +40,17 @@ def split_routes(sequence):
     return routes
 
 
-# ---- gene <-> station helpers ------------------------------------------------
+# gene <-> station helpers 
 
 def station_id_from_gene(instance, gene):
     """Gene 1..N -> station ID (e.g. 3 -> 'CS3'); 0 or invalid -> None."""
     order = _get_context(instance).station_order
-    if isinstance(gene, int) and 1 <= gene <= len(order):
+
+    if (isinstance(gene, int)
+            and not isinstance(gene, bool)
+            and 1 <= gene <= len(order)):
         return order[gene - 1]
+
     return None
 
 
@@ -123,11 +67,6 @@ def nearest_station_gene(instance, customer_id):
 
 
 def random_chromosome(instance, rng=None, stop_probability=0.3):
-    """
-    Random valid chromosome (helper for GA initialisation and tests).
-    Each customer gets a planned stop with probability `stop_probability`
-    (random station), otherwise gene 0 (no planned stop).
-    """
     rng = rng or random
     ctx = _get_context(instance)
     ids = [c.customer_id for c in instance.customers]
@@ -141,13 +80,6 @@ def random_chromosome(instance, rng=None, stop_probability=0.3):
 
 
 def mutate_charge_gene(chromosome, instance, rng=None, customer_id=None, which=None):
-    """
-    Charging mutation (ready to be called from ga.py). Picks one customer
-    (random if not given) and one of its two genes (`which` = "before" or
-    "return", random if not given) and sets it to one of:
-      0 (remove the planned stop) | nearest station | random station.
-    Modifies the chromosome in place and returns it.
-    """
     rng = rng or random
     ids = [c.customer_id for c in instance.customers]
     cid = customer_id if customer_id is not None else rng.choice(ids)
@@ -166,14 +98,6 @@ def mutate_charge_gene(chromosome, instance, rng=None, customer_id=None, which=N
 
 def chromosome_from_routes(routes, instance, charge_before=None, charge_return=None,
                            encode_stops=True):
-    """
-    Build a chromosome from explicit routes (e.g. baseline solutions, to seed
-    the GA). Pads with empty routes up to MAX_VEHICLES.
-
-    encode_stops=True: the decoder is run once and every stop it had to add is
-    written into the genes, so the chromosome itself *contains* the charging
-    plan and decodes to the same solution without repairs.
-    """
     sequence = []
     for i, route in enumerate(routes):
         if i > 0:
@@ -198,26 +122,54 @@ def validate_chromosome(chromosome, instance):
     """Structural check. Returns a list of problem descriptions ([] = valid)."""
     ctx = _get_context(instance)
     problems = []
+
     seps = sum(1 for g in chromosome.sequence if g == SEPARATOR)
+
     if seps != config.MAX_VEHICLES - 1:
-        problems.append(f"expected {config.MAX_VEHICLES - 1} separators, found {seps}")
-    customers_in = [g for g in chromosome.sequence if g != SEPARATOR]
+        problems.append(
+            f"expected {config.MAX_VEHICLES - 1} separators, found {seps}"
+        )
+
+    customers_in = [
+        g for g in chromosome.sequence if g != SEPARATOR
+    ]
+
     if len(customers_in) != len(set(customers_in)):
         problems.append("duplicate customers in sequence")
+
     missing = set(ctx.customers) - set(customers_in)
+
     if missing:
         problems.append(f"missing customers: {sorted(missing)}")
+
     unknown = set(customers_in) - set(ctx.customers)
+
     if unknown:
         problems.append(f"unknown customer IDs: {sorted(unknown)}")
+
     n = len(ctx.station_order)
-    for name, genes in (("charge_before", chromosome.charge_before),
-                        ("charge_return", chromosome.charge_return)):
+
+    for name, genes in (
+        ("charge_before", chromosome.charge_before),
+        ("charge_return", chromosome.charge_return)
+    ):
+        unknown_keys = set(genes) - set(ctx.customers)
+
+        if unknown_keys:
+            problems.append(
+                f"{name} contains unknown customer IDs: "
+                f"{sorted(unknown_keys)}"
+            )
+
         for cid in ctx.customers:
             g = genes.get(cid, NO_STOP)
+
             if not _valid_gene(g, n):
-                problems.append(f"customer {cid}: invalid {name} gene {g!r} "
-                                f"(must be an integer 0..{n})")
+                problems.append(
+                    f"customer {cid}: invalid {name} gene {g!r} "
+                    f"(must be an integer 0..{n})"
+                )
+
     return problems
 
 
@@ -225,9 +177,8 @@ def _valid_gene(gene, n_stations):
     return isinstance(gene, int) and not isinstance(gene, bool) and 0 <= gene <= n_stations
 
 
-# ----------------------------------------------------------------------------
+
 # 2. Result containers
-# ----------------------------------------------------------------------------
 
 class RefValues(NamedTuple):
     """Normalisation references (from the Nearest Neighbour baseline)."""
@@ -280,6 +231,7 @@ class RouteResult:
     repair_before: Dict[object, str] = field(default_factory=dict)
     # violations
     late_customers: int = 0
+    late_depot: int = 0
     total_lateness: float = 0.0
     capacity_excess: float = 0.0
     reserve_events: int = 0
@@ -289,13 +241,17 @@ class RouteResult:
     @property
     def feasible(self):
         """True if this single vehicle route breaks no hard constraint."""
-        return (self.late_customers == 0 and self.capacity_excess <= EPS
-                and self.reserve_events == 0 and self.unreachable_stops == 0)
+        return (self.late_customers == 0
+                and self.late_depot == 0
+                and self.capacity_excess <= EPS
+                and self.reserve_events == 0
+                and self.unreachable_stops == 0)
 
 
 @dataclass
 class Violations:
     late_customers: int = 0
+    late_depot: int = 0
     total_lateness: float = 0.0
     overloaded_vehicles: int = 0
     capacity_excess: float = 0.0
@@ -310,11 +266,11 @@ class Violations:
     @property
     def total(self):
         """Number of hard-constraint violations (0 == feasible)."""
-        return (self.late_customers + self.overloaded_vehicles
+        return (self.late_customers + self.late_depot
+                + self.overloaded_vehicles
                 + self.reserve_events + self.missing_customers
                 + self.duplicate_customers + self.unreachable_stops
                 + self.invalid_stations + self.extra_vehicles)
-
 
 @dataclass
 class EvalResult:
@@ -357,7 +313,9 @@ class EvalResult:
             "skipped_planned_stops": self.skipped_planned_stops,
             "vehicles_used": self.num_vehicles_used,
             "battery_degradation": self.battery_degradation,
-            "violations_total": v.total, "late_customers": v.late_customers,
+            "violations_total": v.total,
+            "late_customers": v.late_customers,
+            "late_depot": v.late_depot,
             "total_lateness": v.total_lateness,
             "overloaded_vehicles": v.overloaded_vehicles,
             "capacity_excess": v.capacity_excess,
@@ -373,9 +331,8 @@ class EvalResult:
         }
 
 
-# ----------------------------------------------------------------------------
+
 # 3. Per-instance cache (distances are computed once, not millions of times)
-# ----------------------------------------------------------------------------
 
 class _Context:
     def __init__(self, instance):
@@ -453,18 +410,10 @@ class _Params:
         return self.base_rate + load / self.vehicle_capacity
 
 
-# ----------------------------------------------------------------------------
+
 # 4. Vehicle simulation (decoder core)
-# ----------------------------------------------------------------------------
 
 def _can_proceed(P, battery, cap, leg_energy, lookahead_dist, load_after):
-    """
-    Battery rule from the brief: the vehicle may start a leg only if
-      (1) it reaches the destination with >= reserve left, and
-      (2) from the destination it can still reach the nearest charging
-          point (station or depot) while keeping the reserve.
-    lookahead_dist is None when the destination is the depot (nothing after).
-    """
     reserve = P.reserve(cap)
     after = battery - leg_energy
     if after < reserve - EPS:
@@ -554,7 +503,7 @@ def _simulate_route(ctx, P, route, charge_before, charge_return, allow_charging,
             load_after = load - ctx.customers[dest].demand
             lookahead = ctx.nearest_charge[dest]
 
-        # ---- 1. planned stop from the chromosome: charge_before of the next
+        # 1. planned stop from the chromosome: charge_before of the next
         #         customer, or charge_return of the last customer when heading home
         planned_done = False
         if is_depot:
@@ -574,7 +523,7 @@ def _simulate_route(ctx, P, route, charge_before, charge_return, allow_charging,
             else:
                 r.skipped_planned_stops += 1     # plan could not be executed
 
-        # ---- 2. repair stop if the battery still cannot make the next leg
+        #2. repair stop if the battery still cannot make the next leg
         direct_energy = ctx.dist[(cur, dest)] * P.factor(load)
         if not _can_proceed(P, battery, cap, direct_energy, lookahead, load_after):
             sid = None
@@ -591,7 +540,7 @@ def _simulate_route(ctx, P, route, charge_before, charge_return, allow_charging,
                 if not planned_done:
                     r.repair_before[dest] = sid
 
-        # ---- 3. travel to destination
+        # 3. travel to destination
         d = ctx.dist[(cur, dest)]
         e = d * P.factor(load)
         t += d / P.speed
@@ -604,7 +553,7 @@ def _simulate_route(ctx, P, route, charge_before, charge_return, allow_charging,
             r.reserve_deficit += reserve - battery
         arrival, arrival_battery = t, battery
 
-        # ---- 4. service / time window
+        # 4. service / time window
         if is_depot:
             late = 0.0
             if P.enforce_depot_due and arrival > ctx.depot.due_date + EPS:
@@ -623,7 +572,11 @@ def _simulate_route(ctx, P, route, charge_before, charge_return, allow_charging,
             t = depart
             node_type = "customer"
         if late > EPS:
-            r.late_customers += 1
+            if is_depot:
+                r.late_depot += 1
+            else:
+                r.late_customers += 1
+
             r.total_lateness += late
 
         load = load_after
@@ -638,9 +591,8 @@ def _simulate_route(ctx, P, route, charge_before, charge_return, allow_charging,
     return r
 
 
-# ----------------------------------------------------------------------------
+
 # 5. Penalties, cost and fitness
-# ----------------------------------------------------------------------------
 
 def compute_penalty(v):
     """
@@ -690,9 +642,8 @@ def get_references(instance):
     return _REFERENCES.get((instance.seed, len(instance.customers)))
 
 
-# ----------------------------------------------------------------------------
+
 # 6. Evaluation entry points
-# ----------------------------------------------------------------------------
 
 def get_evaluation_count():
     return _EVAL_COUNT
@@ -706,21 +657,6 @@ def reset_evaluation_count():
 def evaluate_routes(routes, instance, charge_before=None, charge_return=None,
                     refs=None, allow_charging=True, record_visits=True,
                     count_evaluation=True, invalid_genes=0):
-    """
-    Evaluate explicit routes (list of customer-ID lists). Baselines call this
-    directly (no genes -> every stop is a repair stop); evaluate() calls it
-    after splitting the chromosome.
-
-      charge_before    {customer_id: gene} planned stop before that customer
-                       (0 = none, 1..N = station)
-      charge_return    {customer_id: gene} planned stop on the way back to the
-                       depot; used only for the last customer of a route
-      refs             RefValues; None -> registry (set_references) -> (1,1,1)
-      allow_charging   False -> neither planned nor repair stops (calibration:
-                       "NN without charging should run out of battery")
-      record_visits    False -> skip the per-stop log (faster inside the GA)
-      count_evaluation False -> don't increment the fitness-evaluation counter
-    """
     global _EVAL_COUNT
     if count_evaluation:
         _EVAL_COUNT += 1
@@ -754,6 +690,7 @@ def evaluate_routes(routes, instance, charge_before=None, charge_return=None,
                    extra_vehicles=max(0, len(results) - config.MAX_VEHICLES))
     for r in results:
         v.late_customers += r.late_customers
+        v.late_depot += r.late_depot
         v.total_lateness += r.total_lateness
         v.reserve_events += r.reserve_events
         v.reserve_deficit += r.reserve_deficit
@@ -800,13 +737,7 @@ def evaluate_routes(routes, instance, charge_before=None, charge_return=None,
 
 def check_route(route, instance, charge_before=None, charge_return=None,
                 allow_charging=True, record_visits=False):
-    """
-    Simulate ONE vehicle route (list of customer IDs) and return its
-    RouteResult; use `.feasible` to test it. Meant for constructive heuristics
-    (Nearest Neighbour / Greedy) and local search that grow or modify one
-    route at a time. Does NOT count as a fitness evaluation and ignores
-    missing customers (the route is only part of a solution).
-    """
+    
     return _simulate_route(_get_context(instance), _Params(), list(route),
                            charge_before or {}, charge_return or {}, allow_charging,
                            record_visits, 0)
@@ -817,9 +748,15 @@ def evaluate(chromosome, instance, refs=None, allow_charging=True,
     """Decode + simulate + cost for a Chromosome. Main call used by GA/MA."""
     ctx = _get_context(instance)
     n = len(ctx.station_order)
-    invalid = sum(1 for genes in (chromosome.charge_before, chromosome.charge_return)
-                  for cid, g in genes.items()
-                  if cid in ctx.customers and not _valid_gene(g, n))
+    invalid = sum(
+        1
+        for genes in (
+            chromosome.charge_before,
+            chromosome.charge_return
+        )
+        for cid, g in genes.items()
+        if cid not in ctx.customers or not _valid_gene(g, n)
+    )
     result = evaluate_routes(chromosome.routes(), instance,
                              charge_before=chromosome.charge_before,
                              charge_return=chromosome.charge_return, refs=refs,
@@ -845,9 +782,8 @@ def decode(chromosome, instance):
     return evaluate(chromosome, instance, count_evaluation=False).routes
 
 
-# ----------------------------------------------------------------------------
+
 # 7. Printing helper (for the worked example in the report)
-# ----------------------------------------------------------------------------
 
 def format_solution(result):
     lines = []
