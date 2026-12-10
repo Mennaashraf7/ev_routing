@@ -42,7 +42,7 @@ def default_params():
         # constructive fraction of 1.0 deviates from the brief ("random
         # chromosomes"); see the module docstring.
         "init_stop_probability": getattr(config, "GA_INIT_STOP_PROBABILITY", 0.1),
-        "init_constructive_fraction": getattr(config, "GA_INIT_CONSTRUCTIVE_FRACTION", 1.0),
+        "init_constructive_fraction": getattr(config, "GA_INIT_CONSTRUCTIVE_FRACTION", 0.5),
         "init_noise": getattr(config, "GA_INIT_NOISE", 60.0),
         "max_evaluations": None,   # optional budget (equal-budget comparison)
     }
@@ -104,6 +104,20 @@ def order_crossover(parent1, parent2, rng):
     return Chromosome(sequence, before, ret)
 
 
+def clear_genes_of_changed_routes(child, *parents):
+    """Charging genes belong to a specific route order. If a route of the child
+    is not identical (same customers, same order) to a route of one of the
+    parents, its planned stops are stale, so they are cleared and the decoder
+    rebuilds the charging plan. This avoids carrying useless (costly) stops."""
+    kept = {tuple(r) for p in parents for r in p.routes()}
+    for route in child.routes():
+        if tuple(route) not in kept:
+            for cid in route:
+                child.charge_before[cid] = NO_STOP
+                child.charge_return[cid] = NO_STOP
+    return child
+
+
 # 4. Mutation operators (each keeps the chromosome valid)
 
 def mutate_swap(chrom, instance, rng):
@@ -139,16 +153,24 @@ def mutate(chromosome, instance, rng):
 
 # 5. Population helpers and logging
 
-def constructive_chromosome(instance, rng, noise=60.0):
-    """
-    Randomised time-window-aware construction (initialisation only).
-    Customers are sorted by due date + random noise, then each is put into the
-    FIRST route that stays feasible (checked with the shared evaluator's
-    check_route: capacity, time windows, battery with charging repairs).
-    If no route accepts it a new route is opened; once all vehicles are used
-    it goes to the shortest route and the GA must repair it. Charging stops
-    found by the decoder are written into the genes (encode_stops=True).
-    """
+def _finish_routes(routes, instance):
+    """Turn routes into a chromosome (decoder's charging stops are written
+    into the genes, so the chromosome contains its own charging plan)."""
+    return ev.chromosome_from_routes(routes, instance, encode_stops=True)
+
+
+def _put_somewhere(routes, cid):
+    """No feasible place left: open a new vehicle if allowed, else use the
+    shortest route (the GA has to repair it later)."""
+    if len(routes) < config.MAX_VEHICLES:
+        routes.append([cid])
+    else:
+        min(routes, key=len).append(cid)
+
+
+def constructive_first_fit(instance, rng, noise=60.0):
+    """Customers sorted by due date + random noise, each goes into the FIRST
+    route that stays feasible (capacity, time windows, battery)."""
     cust = {c.customer_id: c for c in instance.customers}
     order = sorted(cust, key=lambda cid: cust[cid].due_date + rng.uniform(0, noise))
     routes = []
@@ -158,17 +180,53 @@ def constructive_chromosome(instance, rng, noise=60.0):
                 route.append(cid)
                 break
         else:
-            if len(routes) < config.MAX_VEHICLES:
-                routes.append([cid])
-            else:
-                min(routes, key=len).append(cid)
-    return ev.chromosome_from_routes(routes, instance, encode_stops=True)
+            _put_somewhere(routes, cid)
+    return _finish_routes(routes, instance)
+
+
+def constructive_insertion(instance, rng, noise=60.0):
+    """Randomised cheapest insertion: same noisy due-date order, but each
+    customer goes to the feasible position (any route) that adds the least
+    distance. Gives geographically compact routes."""
+    cust = {c.customer_id: c for c in instance.customers}
+    order = sorted(cust, key=lambda cid: cust[cid].due_date + rng.uniform(0, noise))
+    routes, dists = [], []
+    for cid in order:
+        best = None                                   # (extra distance, route, pos, new dist)
+        for ri, route in enumerate(routes):
+            for pos in range(len(route) + 1):
+                res = ev.check_route(route[:pos] + [cid] + route[pos:], instance)
+                if res.feasible:
+                    extra = res.distance - dists[ri]
+                    if best is None or extra < best[0]:
+                        best = (extra, ri, pos, res.distance)
+        if best is not None:
+            _, ri, pos, d = best
+            routes[ri].insert(pos, cid)
+            dists[ri] = d
+        else:
+            _put_somewhere(routes, cid)
+            dists = [ev.check_route(r, instance).distance for r in routes]
+    return _finish_routes(routes, instance)
+
+
+CONSTRUCTIVE = (constructive_first_fit, constructive_insertion)
+
+
+def constructive_chromosome(instance, rng, noise=60.0):
+    """One constructive individual; the method is picked at random so the
+    constructive part of the population is diverse."""
+    # insertion gives much shorter routes, so it is used 70% of the time
+    method = constructive_insertion if rng.random() < 0.7 else constructive_first_fit
+    return method(instance, rng, noise)
 
 
 def init_population(instance, size, rng, refs, stop_probability, initial=None,
-                    constructive_fraction=0.0, noise=60.0):
-    """Optional `initial` chromosomes first, then a `constructive_fraction`
-    share of constructive individuals, the rest purely random."""
+                    constructive_fraction=0.5, noise=60.0):
+    """Initial population = optional `initial` chromosomes, then
+    round(size * constructive_fraction) constructive individuals, and the
+    rest purely random chromosomes (diversity). Order is then shuffled-free:
+    selection does not depend on position."""
     chromosomes = []
     for chrom in (initial or [])[:size]:
         problems = ev.validate_chromosome(chrom, instance)
@@ -260,15 +318,17 @@ def run_ga(instance, seed, refs=None, params=None, initial_chromosomes=None,
             p1 = tournament_select(population, p["tournament_size"], rng).chromosome
             p2 = tournament_select(population, p["tournament_size"], rng).chromosome
             if rng.random() < p["crossover_prob"]:
-                children = [order_crossover(p1, p2, rng),
-                            order_crossover(p2, p1, rng)]
+                children = [clear_genes_of_changed_routes(order_crossover(p1, p2, rng), p1, p2),
+                            clear_genes_of_changed_routes(order_crossover(p2, p1, rng), p1, p2)]
             else:
                 children = [p1.copy(), p2.copy()]
             for child in children:
                 if len(offspring) >= n_offspring:
                     break
                 if rng.random() < p["mutation_prob"]:
+                    before = child.copy()
                     mutate(child, instance, rng)
+                    clear_genes_of_changed_routes(child, before)
                 offspring.append(evaluate_individual(child, instance, refs))
 
         if offspring_hook is not None:
