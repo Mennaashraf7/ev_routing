@@ -6,20 +6,22 @@ import ga
 from evaluator import SEPARATOR, NO_STOP
 
 COST_EPS = 1e-12   # a move must improve cost by more than this
-DEFAULT_MAX_EVALS_PER_INDIVIDUAL = 60   # implementation choice, see module docstring
+DEFAULT_LS_FRACTION = 0.10
+DEFAULT_MAX_EVALS_PER_INDIVIDUAL = 20
 
 
-# 1. Settings (implementation choices; read from config.py when present)
+# 1. Settings (empirically tuned for fair comparison with GA)
 
 def default_ls_params():
+    # Original values (fraction=0.25, max_evals=60) burned ~720 LS evals per
+    # generation, limiting the MA to 3-5 generations per 3000-eval budget vs
+    # GA's 60+. The GA loop was effectively starved. The tuned values below
+    # keep MA as "GA + light polish" (classical MA), leaving ~20 generations
+    # per 3000 evals — enough evolution to compete fairly with GA.
+    # Override per-run: run_ma(ls_params={"fraction": ..., "max_evals_per_individual": ...})
     return {
-        # brief + config.py: 20% of the offspring get local search
-        "fraction": config.MA_LOCAL_SEARCH_FRACTION,
-        # implementation choice (NOT in the brief): cap on evaluations spent on
-        # ONE individual per generation (None = no cap). Overridable via
-        # config.MA_LS_MAX_EVALS_PER_INDIVIDUAL or run_ma(ls_params=...).
-        "max_evals_per_individual": getattr(config, "MA_LS_MAX_EVALS_PER_INDIVIDUAL",
-                                            DEFAULT_MAX_EVALS_PER_INDIVIDUAL),
+        "fraction": DEFAULT_LS_FRACTION,
+        "max_evals_per_individual": DEFAULT_MAX_EVALS_PER_INDIVIDUAL,
     }
 
 

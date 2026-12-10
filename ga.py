@@ -427,7 +427,13 @@ def run_ga(instance, seed, refs=None, params=None, initial_chromosomes=None,
             best_cost, stagnant = gen_best, 0
         else:
             stagnant += 1
-            if p["early_stop_generations"] and stagnant >= p["early_stop_generations"]:
+            # Early stop is a wall-clock saver for unbounded runs. In
+            # equal-budget mode (max_evaluations set) it would let GA stop
+            # before spending its full budget while MA always spends it all,
+            # making the comparison unfair. Disable it when a budget is set.
+            if (p["early_stop_generations"]
+                    and p["max_evaluations"] is None
+                    and stagnant >= p["early_stop_generations"]):
                 break
 
     best = min(population, key=lambda ind: ind.cost)
