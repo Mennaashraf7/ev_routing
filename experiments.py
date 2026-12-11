@@ -52,7 +52,7 @@ def _build_run_row(instance_seed, algorithm, run_id, run_seed, eval_result,
 
 
 def run_main_experiments(seeds=None, num_runs=None, base_seed=None, ga_params=None,
-                         ma_params=None, ls_params=None, eval_budget=8000):
+                         ma_params=None, ls_params=None, eval_budget=6000):
     seeds = seeds or config.INSTANCE_RANDOM_SEEDS
     num_runs = num_runs if num_runs is not None else config.EXPERIMENT_RUNS_PER_INSTANCE
     base = _resolve_base_seed(base_seed)
@@ -353,7 +353,11 @@ def run_equal_budget_experiment(seeds=None, num_runs=5, eval_budget=3000, base_s
                 inst,
                 seed=run_seed,
                 refs=refs,
-                params={"max_generations": 500, "max_evaluations": eval_budget},
+                params = {
+    "max_generations": 500,
+    "max_evaluations": eval_budget,
+    "early_stop_generations": 0,
+},
                 initial_chromosomes=seed_chromosomes,
             )
             rows.append(
@@ -373,7 +377,11 @@ def run_equal_budget_experiment(seeds=None, num_runs=5, eval_budget=3000, base_s
                 inst,
                 seed=run_seed,
                 refs=refs,
-                params={"max_generations": 500, "max_evaluations": eval_budget},
+                params = {
+    "max_generations": 500,
+    "max_evaluations": eval_budget,
+    "early_stop_generations": 0,
+},
                 initial_chromosomes=seed_chromosomes,
             )
             rows.append(

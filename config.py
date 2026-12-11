@@ -79,7 +79,7 @@ INFEASIBLE_BASE_PENALTY = 10.0
 
 PENALTIES = {
     "late_time_unit": 0.5,
-    "capacity_unit": 0.5,
+    "capacity_unit": 2.0,
     "battery_reserve_energy_unit": 2.0,
     "missing_customer": 50.0,
     "unreachable_charging_stop": 50.0,

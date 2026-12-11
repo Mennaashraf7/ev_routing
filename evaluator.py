@@ -4,11 +4,12 @@ from typing import Dict, List, NamedTuple, Optional
 
 import config
 
+
 # Constants
 
-SEPARATOR = -1  # route separator inside Part A of the chromosome
-NO_STOP = 0  # charge_before gene value meaning "no planned stop"
-EPS = 1e-9  # floating point tolerance for all comparisons
+SEPARATOR = -1          # route separator inside Part A of the chromosome
+NO_STOP = 0             # charge_before gene value meaning "no planned stop"
+EPS = 1e-9              # floating point tolerance for all comparisons
 
 
 # 1. Chromosome (two parts)
@@ -72,10 +73,8 @@ def random_chromosome(instance, rng=None, stop_probability=0.3):
     sequence = ids + [SEPARATOR] * (config.MAX_VEHICLES - 1)
     rng.shuffle(sequence)
     n = len(ctx.station_order)
-
     def gene():
         return rng.randint(1, n) if rng.random() < stop_probability else NO_STOP
-
     return Chromosome(sequence, {cid: gene() for cid in ids},
                       {cid: gene() for cid in ids})
 
@@ -151,8 +150,8 @@ def validate_chromosome(chromosome, instance):
     n = len(ctx.station_order)
 
     for name, genes in (
-            ("charge_before", chromosome.charge_before),
-            ("charge_return", chromosome.charge_return)
+        ("charge_before", chromosome.charge_before),
+        ("charge_return", chromosome.charge_return)
     ):
         unknown_keys = set(genes) - set(ctx.customers)
 
@@ -178,6 +177,7 @@ def _valid_gene(gene, n_stations):
     return isinstance(gene, int) and not isinstance(gene, bool) and 0 <= gene <= n_stations
 
 
+
 # 2. Result containers
 
 class RefValues(NamedTuple):
@@ -185,14 +185,13 @@ class RefValues(NamedTuple):
     travel_time: float
     energy: float
     charging_time: float
-    vehicles_used: int = 1
 
 
 @dataclass
 class Visit:
     """One stop in a vehicle's decoded route (depot, customer or station)."""
     node_id: object
-    node_type: str  # "depot" | "customer" | "station"
+    node_type: str                 # "depot" | "customer" | "station"
     arrival_time: float
     wait_time: float
     service_start: float
@@ -204,7 +203,7 @@ class Visit:
     energy_charged: float = 0.0
     charge_time: float = 0.0
     late_by: float = 0.0
-    stop_kind: str = ""  # stations only: "planned" | "repair"
+    stop_kind: str = ""            # stations only: "planned" | "repair"
 
 
 @dataclass
@@ -212,7 +211,7 @@ class RouteResult:
     """Simulation outcome for ONE vehicle."""
     vehicle_index: int
     customers: List[int]
-    stops: List[object]  # depot, [stations/customers...], depot
+    stops: List[object]            # depot, [stations/customers...], depot
     visits: List[Visit]
     total_demand: float = 0.0
     distance: float = 0.0
@@ -221,13 +220,15 @@ class RouteResult:
     charging_time: float = 0.0
     waiting_time: float = 0.0
     service_time: float = 0.0
-    finish_time: float = 0.0  # time the vehicle is back at the depot
-    num_charges: int = 0  # planned + repair
-    planned_stops: int = 0  # stops that came from the chromosome genes
-    repair_stops: int = 0  # stops the decoder had to add
-    skipped_planned_stops: int = 0  # planned stops ignored (station unreachable)
-    final_capacity: float = 0.0  # usable battery capacity at the end
-    capacity_lost: float = 0.0  # total degradation (energy units)
+    finish_time: float = 0.0       # time the vehicle is back at the depot
+    num_charges: int = 0           # planned + repair
+    planned_stops: int = 0         # stops that came from the chromosome genes
+    repair_stops: int = 0          # stops the decoder had to add
+    skipped_planned_stops: int = 0 # planned stops ignored (station unreachable)
+    final_capacity: float = 0.0    # usable battery capacity at the end
+    capacity_lost: float = 0.0     # total charging-related capacity loss (energy units)
+    load_extra_energy: float = 0.0  # additional energy consumed because of cargo load
+    load_degradation: float = 0.0   # estimated load-related degradation fraction (proxy)
     # repair stops not preceded by a planned stop: {customer_or_depot: station_id}
     repair_before: Dict[object, str] = field(default_factory=dict)
     # violations
@@ -273,32 +274,33 @@ class Violations:
                 + self.duplicate_customers + self.unreachable_stops
                 + self.invalid_stations + self.extra_vehicles)
 
-
 @dataclass
 class EvalResult:
     routes: List[RouteResult]
     # raw objectives / metrics
     distance: float
-    travel_time: float  # T: pure driving time (waiting/service excluded)
-    energy: float  # E
-    charging_time: float  # C
+    travel_time: float             # T: pure driving time (waiting/service excluded)
+    energy: float                  # E
+    charging_time: float           # C
     waiting_time: float
     service_time: float
-    makespan: float  # latest vehicle return time
-    num_charges: int  # planned + repair
-    planned_stops: int  # executed stops encoded in the chromosome
-    repair_stops: int  # stops added by the decoder (repairs)
-    skipped_planned_stops: int  # planned stops that could not be executed
+    makespan: float                # latest vehicle return time
+    num_charges: int               # planned + repair
+    planned_stops: int             # executed stops encoded in the chromosome
+    repair_stops: int              # stops added by the decoder (repairs)
+    skipped_planned_stops: int     # planned stops that could not be executed
     num_vehicles_used: int
-    battery_degradation: float  # total usable capacity lost, all vehicles
+    battery_degradation: float     # total usable capacity lost through charging, all vehicles
+    load_degradation: float        # estimated load-related degradation fraction (proxy)
+    load_extra_energy: float       # additional energy consumed because of cargo load
     violations: Violations
     feasible: bool
     # cost
-    normalized_objective: float  # weighted T/E/C/V part of the cost
+    normalized_objective: float    # weighted T/E/C part of the cost
     penalty: float
     cost: float
     fitness: float
-    references_set: bool  # False => cost used placeholder refs (1,1,1,1)
+    references_set: bool           # False => cost used placeholder refs (1,1,1)
     # chromosome with every repair stop written back into its genes
     repaired_chromosome: Optional[Chromosome] = None
 
@@ -315,6 +317,8 @@ class EvalResult:
             "skipped_planned_stops": self.skipped_planned_stops,
             "vehicles_used": self.num_vehicles_used,
             "battery_degradation": self.battery_degradation,
+            "load_degradation": self.load_degradation,
+            "load_extra_energy": self.load_extra_energy,
             "violations_total": v.total,
             "late_customers": v.late_customers,
             "late_depot": v.late_depot,
@@ -333,6 +337,7 @@ class EvalResult:
         }
 
 
+
 # 3. Per-instance cache (distances are computed once, not millions of times)
 
 class _Context:
@@ -343,7 +348,7 @@ class _Context:
         self.stations = {s.station_id: s for s in instance.stations}
         self.station_order = [s.station_id for s in instance.stations]  # gene k -> [k-1]
         self.gene_of = {sid: i + 1 for i, sid in enumerate(self.station_order)}
-        self.station_ids = sorted(self.stations)  # deterministic tie-breaks
+        self.station_ids = sorted(self.stations)       # deterministic tie-breaks
 
         nodes = {self.depot_id: self.depot}
         nodes.update(self.customers)
@@ -373,7 +378,7 @@ _EVAL_COUNT = 0
 def _get_context(instance):
     entry = _CTX_CACHE.get(id(instance))
     if entry is None or entry[0] is not instance:
-        entry = (instance, _Context(instance))  # keep instance alive so id() is stable
+        entry = (instance, _Context(instance))   # keep instance alive so id() is stable
         _CTX_CACHE[id(instance)] = entry
     return entry[1]
 
@@ -400,6 +405,10 @@ class _Params:
         self.vehicle_capacity = config.VEHICLE_CAPACITY
         self.deg_base = config.DEGRADATION_BASE_CAPACITY
         self.deg_fractions = config.DEGRADATION_FRACTIONS
+        # Reporting-only proxy; does not affect battery capacity, feasibility, or cost.
+        self.load_deg_coefficient = getattr(
+            config, "LOAD_DEGRADATION_COEFFICIENT", 0.001
+        )
         self.enforce_depot_due = getattr(config, "ENFORCE_DEPOT_DUE_DATE", True)
 
     def reserve(self, cap):
@@ -409,6 +418,7 @@ class _Params:
     def factor(self, load):
         # Energy = distance * (r + load / C)
         return self.base_rate + load / self.vehicle_capacity
+
 
 
 # 4. Vehicle simulation (decoder core)
@@ -472,18 +482,24 @@ def _simulate_route(ctx, P, route, charge_before, charge_return, allow_charging,
         st = ctx.stations[sid]
         d1 = ctx.dist[(cur, sid)]
         e1 = d1 * P.factor(load)
+        # Reporting-only estimate of the extra energy attributable to cargo.
+        extra_energy = max(0.0, e1 - d1 * P.base_rate)
+        r.load_extra_energy += extra_energy
+        r.load_degradation += (
+            P.load_deg_coefficient * extra_energy / P.battery_capacity
+        )
         t += d1 / P.speed
         battery -= e1
         r.distance += d1
         r.energy += e1
         arr_t, arr_b = t, battery
 
-        missing = max(0.0, cap - battery)  # charge to full
+        missing = max(0.0, cap - battery)            # charge to full
         charge_t = missing / st.charging_rate
         t += charge_t
         loss = P.deg_fractions[st.charging_speed] * P.deg_base
-        cap -= loss  # degradation
-        battery = cap  # full, clamped to new cap
+        cap -= loss                                  # degradation
+        battery = cap                                # full, clamped to new cap
         r.charging_time += charge_t
         r.num_charges += 1
         r.capacity_lost += loss
@@ -521,9 +537,9 @@ def _simulate_route(ctx, P, route, charge_before, charge_return, allow_charging,
                 r.planned_stops += 1
                 planned_done = True
             else:
-                r.skipped_planned_stops += 1  # plan could not be executed
+                r.skipped_planned_stops += 1     # plan could not be executed
 
-        # 2. repair stop if the battery still cannot make the next leg
+        #2. repair stop if the battery still cannot make the next leg
         direct_energy = ctx.dist[(cur, dest)] * P.factor(load)
         if not _can_proceed(P, battery, cap, direct_energy, lookahead, load_after):
             sid = None
@@ -543,6 +559,12 @@ def _simulate_route(ctx, P, route, charge_before, charge_return, allow_charging,
         # 3. travel to destination
         d = ctx.dist[(cur, dest)]
         e = d * P.factor(load)
+        # Reporting-only estimate of the extra energy attributable to cargo.
+        extra_energy = max(0.0, e - d * P.base_rate)
+        r.load_extra_energy += extra_energy
+        r.load_degradation += (
+            P.load_deg_coefficient * extra_energy / P.battery_capacity
+        )
         t += d / P.speed
         battery -= e
         r.distance += d
@@ -591,6 +613,7 @@ def _simulate_route(ctx, P, route, charge_before, charge_return, allow_charging,
     return r
 
 
+
 # 5. Penalties, cost and fitness
 
 def compute_penalty(v):
@@ -601,13 +624,13 @@ def compute_penalty(v):
     """
     p = config.PENALTIES
     penalty = (
-            p["late_time_unit"] * v.total_lateness
-            + p["capacity_unit"] * v.capacity_excess
-            + p["battery_reserve_energy_unit"] * v.reserve_deficit
-            + p["missing_customer"] * (v.missing_customers + v.duplicate_customers)
-            + p["unreachable_charging_stop"] * v.unreachable_stops
-            + p["invalid_charging_station"] * v.invalid_stations
-            + p.get("extra_vehicle", p["missing_customer"]) * v.extra_vehicles
+        p["late_time_unit"] * v.total_lateness
+        + p["capacity_unit"] * v.capacity_excess
+        + p["battery_reserve_energy_unit"] * v.reserve_deficit
+        + p["missing_customer"] * (v.missing_customers + v.duplicate_customers)
+        + p["unreachable_charging_stop"] * v.unreachable_stops
+        + p["invalid_charging_station"] * v.invalid_stations
+        + p.get("extra_vehicle", p["missing_customer"]) * v.extra_vehicles
     )
     if v.total > 0:
         penalty += getattr(config, "INFEASIBLE_BASE_PENALTY", 1000.0)
@@ -615,40 +638,21 @@ def compute_penalty(v):
 
 
 def _safe_ref(x):
-    return x if x > EPS else 1.0  # avoids division by zero
+    return x if x > EPS else 1.0    # avoids division by zero (e.g. NN never charged)
 
 
-def compute_cost(travel_time, energy, charging_time, refs, penalty, vehicles_used=1):
-    """
-    Cost = normalised multi-objective sum + penalties.
-    When NN used charging stops (C_ref > 0), T, E, C and fleet size V are each
-    normalised against NN's actual values. When NN never charged (C_ref == 0),
-    driving and charging times share the same time unit and are combined as
-    (T + C) / T_ref so no artificial charging reference is invented.
-    """
-    v_ref = max(1, getattr(refs, "vehicles_used", 1))
-    v_term = vehicles_used / v_ref
-
-    if refs.charging_time > EPS:
-        objective = 0.25 * (
-                travel_time / _safe_ref(refs.travel_time)
-                + energy / _safe_ref(refs.energy)
-                + charging_time / refs.charging_time
-                + v_term
-        )
-    else:
-        objective = (1.0 / 3.0) * (
-                (travel_time + charging_time) / _safe_ref(refs.travel_time)
-                + energy / _safe_ref(refs.energy)
-                + v_term
-        )
+def compute_cost(travel_time, energy, charging_time, refs, penalty):
+    """Cost = weighted sum of T/T_ref, E/E_ref, C/C_ref + penalties."""
+    w = config.OBJECTIVE_WEIGHTS
+    objective = (w["travel_time"] * travel_time / _safe_ref(refs.travel_time)
+                 + w["energy"] * energy / _safe_ref(refs.energy)
+                 + w["charging_time"] * charging_time / _safe_ref(refs.charging_time))
     return objective, objective + penalty
 
 
 def make_references(result):
-    """Turn the Nearest Neighbour result into T_ref, E_ref, C_ref, V_ref."""
-    return RefValues(result.travel_time, result.energy,
-                     result.charging_time, result.num_vehicles_used)
+    """Turn the Nearest Neighbour result into T_ref, E_ref, C_ref."""
+    return RefValues(result.travel_time, result.energy, result.charging_time)
 
 
 def set_references(instance, refs):
@@ -658,6 +662,7 @@ def set_references(instance, refs):
 
 def get_references(instance):
     return _REFERENCES.get((instance.seed, len(instance.customers)))
+
 
 
 # 6. Evaluation entry points
@@ -726,14 +731,13 @@ def evaluate_routes(routes, instance, charge_before=None, charge_return=None,
     if refs is None:
         refs = get_references(instance)
     if refs is None:
-        refs, refs_set = RefValues(1.0, 1.0, 1.0, 1), False
+        refs, refs_set = RefValues(1.0, 1.0, 1.0), False
 
     penalty = compute_penalty(v)
     # optional: discourage relying on repairs so the GA learns to plan stops
-    # itself (default 0 -> cost stays pure T/E/C/V + violation penalties)
+    # itself (default 0 -> cost stays pure T/E/C + violation penalties)
     penalty += getattr(config, "REPAIR_STOP_PENALTY", 0.0) * repairs
-    objective, cost = compute_cost(T, E, C, refs, penalty,
-                                   vehicles_used=len(results))
+    objective, cost = compute_cost(T, E, C, refs, penalty)
 
     return EvalResult(
         routes=results,
@@ -747,6 +751,8 @@ def evaluate_routes(routes, instance, charge_before=None, charge_return=None,
         skipped_planned_stops=sum(r.skipped_planned_stops for r in results),
         num_vehicles_used=len(results),
         battery_degradation=sum(r.capacity_lost for r in results),
+        load_degradation=sum(r.load_degradation for r in results),
+        load_extra_energy=sum(r.load_extra_energy for r in results),
         violations=v, feasible=(v.total == 0),
         normalized_objective=objective, penalty=penalty, cost=cost,
         fitness=1.0 / (1.0 + cost), references_set=refs_set,
@@ -755,6 +761,7 @@ def evaluate_routes(routes, instance, charge_before=None, charge_return=None,
 
 def check_route(route, instance, charge_before=None, charge_return=None,
                 allow_charging=True, record_visits=False):
+    
     return _simulate_route(_get_context(instance), _Params(), list(route),
                            charge_before or {}, charge_return or {}, allow_charging,
                            record_visits, 0)
@@ -799,6 +806,7 @@ def decode(chromosome, instance):
     return evaluate(chromosome, instance, count_evaluation=False).routes
 
 
+
 # 7. Printing helper (for the worked example in the report)
 
 def format_solution(result):
@@ -832,7 +840,7 @@ if __name__ == "__main__":
 
     config.validate_config()
     inst = create_problem_instance(config.INSTANCE_RANDOM_SEEDS[0])
-    rng = random.Random()
+    rng = random.Random(0)
     chrom = random_chromosome(inst, rng)
     print("Chromosome valid:", validate_chromosome(chrom, inst) == [])
     print("Part A:", chrom.sequence)
