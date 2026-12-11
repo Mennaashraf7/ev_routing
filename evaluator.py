@@ -232,7 +232,6 @@ class RouteResult:
     repair_before: Dict[object, str] = field(default_factory=dict)
     # violations
     late_customers: int = 0
-    late_depot: int = 0
     total_lateness: float = 0.0
     capacity_excess: float = 0.0
     reserve_events: int = 0
@@ -242,17 +241,12 @@ class RouteResult:
     @property
     def feasible(self):
         """True if this single vehicle route breaks no hard constraint."""
-        return (self.late_customers == 0
-                and self.late_depot == 0
-                and self.capacity_excess <= EPS
-                and self.reserve_events == 0
-                and self.unreachable_stops == 0)
-
+        return (self.late_customers == 0 and self.capacity_excess <= EPS
+                and self.reserve_events == 0 and self.unreachable_stops == 0)
 
 @dataclass
 class Violations:
     late_customers: int = 0
-    late_depot: int = 0
     total_lateness: float = 0.0
     overloaded_vehicles: int = 0
     capacity_excess: float = 0.0
@@ -267,8 +261,7 @@ class Violations:
     @property
     def total(self):
         """Number of hard-constraint violations (0 == feasible)."""
-        return (self.late_customers + self.late_depot
-                + self.overloaded_vehicles
+        return (self.late_customers + self.overloaded_vehicles
                 + self.reserve_events + self.missing_customers
                 + self.duplicate_customers + self.unreachable_stops
                 + self.invalid_stations + self.extra_vehicles)
@@ -315,9 +308,7 @@ class EvalResult:
             "skipped_planned_stops": self.skipped_planned_stops,
             "vehicles_used": self.num_vehicles_used,
             "battery_degradation": self.battery_degradation,
-            "violations_total": v.total,
-            "late_customers": v.late_customers,
-            "late_depot": v.late_depot,
+            "violations_total": v.total, "late_customers": v.late_customers,
             "total_lateness": v.total_lateness,
             "overloaded_vehicles": v.overloaded_vehicles,
             "capacity_excess": v.capacity_excess,
@@ -572,11 +563,7 @@ def _simulate_route(ctx, P, route, charge_before, charge_return, allow_charging,
             t = depart
             node_type = "customer"
         if late > EPS:
-            if is_depot:
-                r.late_depot += 1
-            else:
-                r.late_customers += 1
-
+            r.late_customers += 1
             r.total_lateness += late
 
         load = load_after
@@ -707,7 +694,6 @@ def evaluate_routes(routes, instance, charge_before=None, charge_return=None,
                    extra_vehicles=max(0, len(results) - config.MAX_VEHICLES))
     for r in results:
         v.late_customers += r.late_customers
-        v.late_depot += r.late_depot
         v.total_lateness += r.total_lateness
         v.reserve_events += r.reserve_events
         v.reserve_deficit += r.reserve_deficit

@@ -1,9 +1,11 @@
+import math
 import random
 import time
 from dataclasses import dataclass, field
 
 import config
 import evaluator as ev
+from baselines import _sort_by_distance
 from evaluator import Chromosome, SEPARATOR, NO_STOP
 
 
@@ -25,7 +27,9 @@ class Individual:
 
 def evaluate_individual(chromosome, instance, refs=None):
     result = ev.evaluate(chromosome, instance, refs=refs, record_visits=False)
-    return Individual(chromosome, result)
+    # store the chromosome WITH the decoder's repair stops written into its genes,
+    # so good charging plans are inherited by the offspring
+    return Individual(result.repaired_chromosome, result)
 
 
 def default_params():
@@ -42,7 +46,9 @@ def default_params():
         # constructive fraction of 1.0 deviates from the brief ("random
         # chromosomes"); see the module docstring.
         "init_stop_probability": getattr(config, "GA_INIT_STOP_PROBABILITY", 0.1),
-        "init_constructive_fraction": getattr(config, "GA_INIT_CONSTRUCTIVE_FRACTION", 0.5),
+        "init_random_fraction": getattr(config, "GA_INIT_RANDOM_FRACTION", 0.5),  # minimum share of random individuals
+        "init_nn_share": getattr(config, "GA_INIT_NN_SHARE", 0.5),
+        "init_random_mode": getattr(config, "GA_INIT_RANDOM_MODE", "semi"),  # "semi" | "pure"   # share of heuristic part built by randomized NN
         "init_noise": getattr(config, "GA_INIT_NOISE", 60.0),
         "max_evaluations": None,   # optional budget (equal-budget comparison)
     }
@@ -142,7 +148,22 @@ def mutate_charging(chrom, instance, rng):
     ev.mutate_charge_gene(chrom, instance, rng)    # evaluator's own operator
 
 
-MUTATIONS = (mutate_swap, mutate_inversion, mutate_charging, mutate_route_boundary)
+def mutate_relocate_near(chrom, instance, rng, k_near=5):
+    """Move one customer right before/after one of its k nearest customers
+    (usually lands in another, geographically sensible route)."""
+    ctx = ev._get_context(instance)
+    seq = chrom.sequence
+    cid = rng.choice([g for g in seq if g != SEPARATOR])
+    near = sorted((c for c in ctx.customers if c != cid),
+                  key=lambda c: ctx.dist[(cid, c)])[:k_near]
+    target = rng.choice(near)
+    seq.remove(cid)
+    pos = seq.index(target)
+    seq.insert(pos + rng.randint(0, 1), cid)
+
+
+MUTATIONS = (mutate_swap, mutate_inversion, mutate_charging, mutate_route_boundary,
+             mutate_relocate_near)
 
 
 def mutate(chromosome, instance, rng):
@@ -221,23 +242,82 @@ def constructive_chromosome(instance, rng, noise=60.0):
     return method(instance, rng, noise)
 
 
+def randomized_nn(instance, rng, noise=None):
+    """Nearest Neighbour with a restricted candidate list: at every step pick
+    randomly among the `rcl` nearest FEASIBLE customers (rcl random in 2..5)."""
+    rcl = rng.randint(2, 5)
+    cust = instance.customer_by_id
+    unvisited, routes = set(cust), []
+    while unvisited and len(routes) < config.MAX_VEHICLES:
+        route, node = [], instance.depot
+        while unvisited:
+            ranked = _sort_by_distance(node, unvisited, cust, instance)
+            feasible = []
+            for cid in ranked[:20]:                  # cap the number of checks
+                if ev.check_route(route + [cid], instance).feasible:
+                    feasible.append(cid)
+                    if len(feasible) == rcl:
+                        break
+            if feasible:
+                cid = rng.choice(feasible)
+            elif not route:
+                cid = ranked[0]                      # same rule as baseline NN
+            else:
+                break                                # route is full: close it
+            route.append(cid)
+            node = cust[cid]
+            unvisited.remove(cid)
+        routes.append(route)
+    for cid in sorted(unvisited):                    # leftovers (rare)
+        _put_somewhere(routes, cid)
+    return _finish_routes(routes, instance)
+
+
+def semi_random_chromosome(instance, rng):
+    """Random but not hopeless: customers are dealt at random into k routes
+    (respecting capacity), each route is then sorted by due date, so time
+    windows are mostly respected. Pure random chromosomes are almost always
+    infeasible and die in generation 1."""
+    cust = instance.customer_by_id
+    ids = list(cust)
+    rng.shuffle(ids)
+    cap = config.VEHICLE_CAPACITY
+    k_min = max(1, math.ceil(sum(c.demand for c in cust.values()) / cap))
+    k = rng.randint(min(k_min, config.MAX_VEHICLES), min(config.MAX_VEHICLES, k_min + 3))
+    routes, loads = [[] for _ in range(k)], [0.0] * k
+    for cid in ids:
+        fits = [i for i in range(k) if loads[i] + cust[cid].demand <= cap]
+        i = rng.choice(fits) if fits else min(range(k), key=loads.__getitem__)
+        routes[i].append(cid)
+        loads[i] += cust[cid].demand
+    for r in routes:
+        r.sort(key=lambda c: cust[c].due_date)
+    return ev.chromosome_from_routes(routes, instance, encode_stops=True)
+
+
 def init_population(instance, size, rng, refs, stop_probability, initial=None,
-                    constructive_fraction=0.5, noise=60.0):
-    """Initial population = optional `initial` chromosomes, then
-    round(size * constructive_fraction) constructive individuals, and the
-    rest purely random chromosomes (diversity). Order is then shuffled-free:
-    selection does not depend on position."""
+                    random_fraction=0.5, nn_share=0.5, noise=60.0,
+                    random_mode="semi"):
+    """Mix: >= random_fraction random chromosomes; the remaining slots are
+    split between randomized-NN and constructive individuals."""
     chromosomes = []
     for chrom in (initial or [])[:size]:
         problems = ev.validate_chromosome(chrom, instance)
         if problems:
             raise ValueError(f"Invalid initial chromosome: {problems}")
         chromosomes.append(chrom.copy())
-    target = min(size, len(chromosomes) + round(size * constructive_fraction))
-    while len(chromosomes) < target:
+    n_random = math.ceil(size * random_fraction)
+    n_heur = max(0, size - n_random - len(chromosomes))
+    n_nn = round(n_heur * nn_share)
+    for _ in range(n_nn):
+        chromosomes.append(randomized_nn(instance, rng))
+    for _ in range(n_heur - n_nn):
         chromosomes.append(constructive_chromosome(instance, rng, noise))
     while len(chromosomes) < size:
-        chromosomes.append(ev.random_chromosome(instance, rng, stop_probability))
+        if random_mode == "semi":
+            chromosomes.append(semi_random_chromosome(instance, rng))
+        else:                                  # "pure" = brief's random chromosome
+            chromosomes.append(ev.random_chromosome(instance, rng, stop_probability))
     return [evaluate_individual(c, instance, refs) for c in chromosomes]
 
 
@@ -292,7 +372,8 @@ def run_ga(instance, seed, refs=None, params=None, initial_chromosomes=None,
 
     population = init_population(instance, p["population_size"], rng, refs,
                                  p["init_stop_probability"], initial_chromosomes,
-                                 p["init_constructive_fraction"], p["init_noise"])
+                                 p["init_random_fraction"], p["init_nn_share"],
+                                 p["init_noise"], p["init_random_mode"])
     history = []
     _log(history, 0, population, evals())
 
@@ -346,7 +427,13 @@ def run_ga(instance, seed, refs=None, params=None, initial_chromosomes=None,
             best_cost, stagnant = gen_best, 0
         else:
             stagnant += 1
-            if p["early_stop_generations"] and stagnant >= p["early_stop_generations"]:
+            # Early stop is a wall-clock saver for unbounded runs. In
+            # equal-budget mode (max_evaluations set) it would let GA stop
+            # before spending its full budget while MA always spends it all,
+            # making the comparison unfair. Disable it when a budget is set.
+            if (p["early_stop_generations"]
+                    and p["max_evaluations"] is None
+                    and stagnant >= p["early_stop_generations"]):
                 break
 
     best = min(population, key=lambda ind: ind.cost)
@@ -363,7 +450,14 @@ if __name__ == "__main__":
     run_seed = random.SystemRandom().randint(1000, 999999)
     res = run_ga(inst, seed=run_seed)
     r = res.best.result
+<<<<<<< HEAD
     print(f"seed={run_seed} gens={res.generations} evals={res.evaluations} time={res.runtime:.1f}s")
+=======
+    h0, h1 = res.history[0], res.history[-1]
+    print(f"init best cost={h0['best_cost']:.4f} feasible={h0['feasible_count']} | "
+          f"final best cost={h1['best_cost']:.4f} feasible={h1['feasible_count']}")
+    print(f"gens={res.generations} evals={res.evaluations} time={res.runtime:.1f}s")
+>>>>>>> 294c0697dde28d54df8fa0c75367be7e202f9a48
     print(f"best cost={r.cost:.4f} feasible={r.feasible} "
           f"T={r.travel_time:.1f} E={r.energy:.1f} C={r.charging_time:.1f} "
           f"violations={r.violations.total}")
