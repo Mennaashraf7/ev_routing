@@ -24,6 +24,11 @@ def run_single_demo(seed=1, algo="all", base_seed=None):
         print("\n--- Greedy EV Routing ---")
         print(ev.format_solution(greedy_res))
 
+    if algo in ("cw", "all"):
+        print("\n--- Clarke-Wright Savings (CW) ---")
+        cw_res = baselines.clarke_wright_savings(inst, refs=refs, allow_charging=True)
+        print(ev.format_solution(cw_res))
+
     if algo in ("ga", "all"):
         print("\n--- Genetic Algorithm (GA) ---")
         ga_out = ga.run_ga(inst, seed=base, refs=refs)
@@ -61,7 +66,7 @@ def main():
     )
     parser.add_argument(
         "--algo",
-        choices=["nn", "greedy", "ga", "ma", "all"],
+        choices=["nn", "greedy", "cw", "ga", "ma", "all"],
         default="all",
         help="Algorithm to run in demo mode.",
     )

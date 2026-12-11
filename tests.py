@@ -6,12 +6,16 @@ import baselines
 import ga
 import local_search
 from problem import Customer, ChargingStation, ProblemInstance, create_problem_instance
+
+
 def _check(condition, error_message):
     """
         throws error if condition is false
     """
     if not condition:
         raise ValueError(error_message)
+
+
 def test_config_and_data():
     """
     testing data and seeds where same seed give same customers to check in different algorithm with same conditions and data
@@ -45,6 +49,8 @@ def test_config_and_data():
             st.charging_rate in config.CHARGING_RATES.values(),
             f"Invalid charging rate on station {st.station_id}.",
         )
+
+
 def test_hand_calculated_route():
     """
     testing route and make calculation to make sure it's true and reference if there is an unexpected problem
@@ -80,21 +86,24 @@ def test_hand_calculated_route():
     )
     _check(math.isclose(res.cost, 1.0, rel_tol=1e-6), "Normalized cost mismatch.")
     _check(math.isclose(res.fitness, 0.5, rel_tol=1e-6), "Fitness mismatch.")
+
+
 def test_constraints_and_calibration():
     """
-    TESTING GREEDY METHOD AND NN
+    TESTING GREEDY METHOD, CW AND NN
     """
-    any_no_charge_failure = False #HERE TO CHECK THAT vehicles NEED REALLY THE STATION AND CHARGES END
+    any_no_charge_failure = False  # HERE TO CHECK THAT vehicles NEED REALLY THE STATION AND CHARGES END
     for seed in config.INSTANCE_RANDOM_SEEDS:
         inst = create_problem_instance(seed)
-        nn_no_charge = baselines.nearest_neighbour(inst, allow_charging=False)#NO CHARGING TEST
+        nn_no_charge = baselines.nearest_neighbour(inst, allow_charging=False)  # NO CHARGING TEST
         if not nn_no_charge.feasible:
             any_no_charge_failure = True
         nn_res, greedy_res, refs = baselines.run_baselines(inst)
+        cw_res = baselines.clarke_wright_savings(inst, refs=refs, allow_charging=True)
         expected_ids = {c.customer_id for c in inst.customers}
-        for res in (nn_res, greedy_res):
+        for res in (nn_res, greedy_res, cw_res):
             """
-            RUNNING GREEDY AND NN AND CHECK DEPOT AND CUSTOMERS
+            RUNNING GREEDY, CW AND NN AND CHECK DEPOT AND CUSTOMERS
             """
             visited = []
             for r in res.routes:
@@ -112,6 +121,8 @@ def test_constraints_and_calibration():
         any_no_charge_failure is True,
         "Calibration error: disabling charging never caused battery failure.",
     )
+
+
 def test_ga_and_ma_operators():
     """
     TESTING GA AND MA OPERATORS AND COMPARE IT WITH NN REFERENCE (refs)
@@ -157,6 +168,8 @@ def test_ga_and_ma_operators():
         ls_params={"fraction": 0.2, "max_evals_per_individual": 10},
     )
     _check(ma_out.best.result.feasible is True, "MA best solution is not feasible.")
+
+
 def run_all_tests():
     """
         TESTING ALL OPERATIONS AND CATCHING THE ERROR TO RAISE IT BY LOOPING AND COUNTING ERRORS
@@ -181,5 +194,7 @@ def run_all_tests():
     print(f"\nSummary: {passed} passed, {failed} failed.")
     if failed > 0:
         raise RuntimeError(f"{failed} test(s) failed.")
+
+
 if __name__ == "__main__":
     run_all_tests()

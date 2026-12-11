@@ -51,7 +51,7 @@ def _assign_remaining_customers(routes, unvisited, customer_map, instance):
                 candidate = route[:pos] + [cid] + route[pos:]
                 res = ev.check_route(candidate, instance)
                 score = (
-                    res.late_customers + res.reserve_events + res.unreachable_stops,
+                    res.late_customers + res.late_depot + res.reserve_events + res.unreachable_stops,
                     res.capacity_excess,
                     res.distance,
                 )
@@ -68,29 +68,40 @@ def nearest_neighbour(instance, allow_charging=True, refs=None):
     customer_map = instance.customer_by_id
     unvisited = set(customer_map.keys())
     routes = []
+
     while unvisited and len(routes) < config.MAX_VEHICLES:
         current_route = []
         current_node = instance.depot
+
         while unvisited:
-            nearest_cid = _nearest_node(
+            candidates = _sort_by_distance(
                 current_node, unvisited, customer_map, instance
             )
-            candidate_route = current_route + [nearest_cid]
-            if ev.check_route(
-                candidate_route, instance, allow_charging=allow_charging
-            ).feasible:
-                current_route.append(nearest_cid)
-                current_node = customer_map[nearest_cid]
-                unvisited.remove(nearest_cid)
+            chosen_cid = None
+            for cid in candidates:
+                if ev.check_route(
+                    current_route + [cid], instance, allow_charging=allow_charging
+                ).feasible:
+                    chosen_cid = cid
+                    break
+
+            if chosen_cid is not None:
+                current_route.append(chosen_cid)
+                current_node = customer_map[chosen_cid]
+                unvisited.remove(chosen_cid)
             else:
                 if not current_route:
-                    current_route.append(nearest_cid)
-                    unvisited.remove(nearest_cid)
+                    fallback_cid = candidates[0]
+                    current_route.append(fallback_cid)
+                    unvisited.remove(fallback_cid)
                 break
+
         if current_route:
             routes.append(current_route)
+
     if unvisited:
         _assign_remaining_customers(routes, unvisited, customer_map, instance)
+
     return ev.evaluate_routes(
         routes,
         instance,
@@ -143,6 +154,57 @@ def greedy_ev_routing(instance, refs=None, allow_charging=True):
             unvisited.remove(cid)
 
     if unvisited:
+        _assign_remaining_customers(routes, unvisited, customer_map, instance)
+
+    return ev.evaluate_routes(
+        routes,
+        instance,
+        refs=refs,
+        allow_charging=allow_charging,
+        record_visits=True,
+        count_evaluation=False,
+    )
+def clarke_wright_savings(instance, refs=None, allow_charging=True):
+    if refs is None:
+        refs = ev.get_references(instance)
+    customer_map = instance.customer_by_id
+    depot = instance.depot
+    cids = sorted(customer_map.keys())
+
+    # 1. Start with one dedicated route per customer: [Depot -> i -> Depot]
+    routes = [[cid] for cid in cids]
+
+    # 2. Compute directed savings S(i, j) = d(0, i) + d(0, j) - d(i, j)
+    savings = []
+    for i in cids:
+        d_0i = instance.distance(depot, customer_map[i])
+        for j in cids:
+            if i == j:
+                continue
+            d_0j = instance.distance(depot, customer_map[j])
+            d_ij = instance.distance(customer_map[i], customer_map[j])
+            savings.append((d_0i + d_0j - d_ij, i, j))
+
+    savings.sort(key=lambda item: (-item[0], item[1], item[2]))
+
+    # 3. Iteratively merge routes from highest saving to lowest
+    for _, i, j in savings:
+        r_i = next(idx for idx, r in enumerate(routes) if i in r)
+        r_j = next(idx for idx, r in enumerate(routes) if j in r)
+        if r_i == r_j:
+            continue
+        if routes[r_i][-1] == i and routes[r_j][0] == j:
+            merged = routes[r_i] + routes[r_j]
+            if ev.check_route(merged, instance, allow_charging=allow_charging).feasible:
+                routes[r_i] = merged
+                routes.pop(r_j)
+
+    # 4. Enforce MAX_VEHICLES if time windows prevented merging down to MAX_VEHICLES
+    if len(routes) > config.MAX_VEHICLES:
+        routes.sort(key=len, reverse=True)
+        extra_routes = routes[config.MAX_VEHICLES:]
+        routes = routes[:config.MAX_VEHICLES]
+        unvisited = {cid for r in extra_routes for cid in r}
         _assign_remaining_customers(routes, unvisited, customer_map, instance)
 
     return ev.evaluate_routes(

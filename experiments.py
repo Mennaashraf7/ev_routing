@@ -81,6 +81,9 @@ def run_main_experiments(seeds=None, num_runs=None, base_seed=None, ga_params=No
         t0 = time.perf_counter()
         greedy_res = baselines.greedy_ev_routing(inst, refs=refs, allow_charging=True)
         greedy_time = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        cw_res = baselines.clarke_wright_savings(inst, refs=refs, allow_charging=True)
+        cw_time = time.perf_counter() - t0
 
         raw_rows.append(
             _build_run_row(inst_seed, "NN", 0, inst_seed, nn_res, runtime=nn_time)
@@ -88,13 +91,29 @@ def run_main_experiments(seeds=None, num_runs=None, base_seed=None, ga_params=No
         raw_rows.append(
             _build_run_row(inst_seed, "Greedy", 0, inst_seed, greedy_res, runtime=greedy_time)
         )
+        raw_rows.append(
+            _build_run_row(inst_seed, "CW", 0, inst_seed, cw_res, runtime=cw_time)
+        )
 
+        seed_chromosomes = [
+            baselines.to_chromosome(nn_res, inst),
+            baselines.to_chromosome(greedy_res, inst),
+            baselines.to_chromosome(cw_res, inst),
+        ]
+
+        best_ga_ind = None
         best_ma_ind = None
 
         for run_idx in range(num_runs):
             run_seed = base + inst_seed * 100 + run_idx
 
-            ga_out = ga.run_ga(inst, seed=run_seed, refs=refs, params=ga_params)
+            ga_out = ga.run_ga(
+                inst,
+                seed=run_seed,
+                refs=refs,
+                params=ga_params,
+                initial_chromosomes=seed_chromosomes,
+            )
             raw_rows.append(
                 _build_run_row(
                     inst_seed,
@@ -116,11 +135,17 @@ def run_main_experiments(seeds=None, num_runs=None, base_seed=None, ga_params=No
                 conv.update(h)
                 convergence_rows.append(conv)
 
+            if best_ga_ind is None or (
+                not ga_out.best.result.feasible, ga_out.best.cost
+            ) < (not best_ga_ind.result.feasible, best_ga_ind.cost):
+                best_ga_ind = ga_out.best
+
             ma_out = local_search.run_ma(
                 inst,
                 seed=run_seed,
                 refs=refs,
                 params=ma_params,
+                initial_chromosomes=seed_chromosomes,
                 ls_params=ls_params,
             )
             raw_rows.append(
@@ -144,21 +169,46 @@ def run_main_experiments(seeds=None, num_runs=None, base_seed=None, ga_params=No
                 conv.update(h)
                 convergence_rows.append(conv)
 
-            if best_ma_ind is None or ma_out.best.cost < best_ma_ind.cost:
+            if best_ma_ind is None or (
+                not ma_out.best.result.feasible, ma_out.best.cost
+            ) < (not best_ma_ind.result.feasible, best_ma_ind.cost):
                 best_ma_ind = ma_out.best
 
-        best_eval = ev.evaluate(
+        best_ga_res = ev.evaluate(
+            best_ga_ind.chromosome,
+            inst,
+            refs=refs,
+            record_visits=True,
+            count_evaluation=False,
+        )
+        best_ma_res = ev.evaluate(
             best_ma_ind.chromosome,
             inst,
             refs=refs,
             record_visits=True,
             count_evaluation=False,
         )
-        best_solutions[inst_seed] = (inst, best_eval)
+
+        candidates = [
+            ("NN", nn_res),
+            ("Greedy", greedy_res),
+            ("CW", cw_res),
+            ("GA", best_ga_res),
+            ("MA", best_ma_res),
+        ]
+        winner_name, winner_res = min(
+            candidates, key=lambda item: (not item[1].feasible, item[1].cost)
+        )
+        best_solutions[inst_seed] = (inst, winner_res, winner_name)
+
         print(
             f"[Instance seed={inst_seed}] Done ({num_runs} runs) | "
-            f"NN cost={nn_res.cost:.4f}, Greedy cost={greedy_res.cost:.4f}, "
-            f"Best MA cost={best_eval.cost:.4f} (feasible={best_eval.feasible})"
+            f"NN={nn_res.cost:.4f} (feasible={nn_res.feasible}), "
+            f"Greedy={greedy_res.cost:.4f} (feasible={greedy_res.feasible}), "
+            f"CW={cw_res.cost:.4f} (feasible={cw_res.feasible}), "
+            f"GA={best_ga_res.cost:.4f} (feasible={best_ga_res.feasible}), "
+            f"MA={best_ma_res.cost:.4f} (feasible={best_ma_res.feasible}) "
+            f"--> BEST: {winner_name} ({winner_res.cost:.4f})"
         )
 
     return raw_rows, convergence_rows, best_solutions
@@ -169,7 +219,7 @@ def summarize_results(raw_rows):
         return []
 
     df = pd.DataFrame(raw_rows)
-    algorithms = ["NN", "Greedy", "GA", "MA"]
+    algorithms = ["NN", "Greedy", "CW", "GA", "MA"]
     summary_rows = []
 
     for algo in algorithms:
@@ -280,7 +330,13 @@ def run_equal_budget_experiment(seeds=None, num_runs=5, eval_budget=3000, base_s
 
     for inst_seed in seeds:
         inst = create_problem_instance(inst_seed)
-        _, _, refs = baselines.run_baselines(inst)
+        nn_res, greedy_res, refs = baselines.run_baselines(inst)
+        cw_res = baselines.clarke_wright_savings(inst, refs=refs, allow_charging=True)
+        seed_chromosomes = [
+            baselines.to_chromosome(nn_res, inst),
+            baselines.to_chromosome(greedy_res, inst),
+            baselines.to_chromosome(cw_res, inst),
+        ]
 
         for run_idx in range(num_runs):
             run_seed = base + 5000 + inst_seed * 100 + run_idx
@@ -290,6 +346,7 @@ def run_equal_budget_experiment(seeds=None, num_runs=5, eval_budget=3000, base_s
                 seed=run_seed,
                 refs=refs,
                 params={"max_generations": 500, "max_evaluations": eval_budget},
+                initial_chromosomes=seed_chromosomes,
             )
             rows.append(
                 _build_run_row(
@@ -309,6 +366,7 @@ def run_equal_budget_experiment(seeds=None, num_runs=5, eval_budget=3000, base_s
                 seed=run_seed,
                 refs=refs,
                 params={"max_generations": 500, "max_evaluations": eval_budget},
+                initial_chromosomes=seed_chromosomes,
             )
             rows.append(
                 _build_run_row(
@@ -433,9 +491,11 @@ def run_scalability_50_customers(num_runs=5, base_seed=None):
     )
 
     nn_res, greedy_res, refs = baselines.run_baselines(inst_50)
+    cw_res = baselines.clarke_wright_savings(inst_50, refs=refs, allow_charging=True)
     rows = [
         _build_run_row(50, "NN_50", 0, 50, nn_res),
         _build_run_row(50, "Greedy_50", 0, 50, greedy_res),
+        _build_run_row(50, "CW_50", 0, 50, cw_res),
     ]
 
     for run_idx in range(num_runs):
@@ -464,7 +524,7 @@ def _plot_metric_bar(summary_rows, mean_key, std_key, ylabel, title, filename):
     algos = [r["algorithm"] for r in summary_rows]
     means = [r[mean_key] for r in summary_rows]
     stds = [r[std_key] if std_key else 0.0 for r in summary_rows]
-    colors = ["#7f8c8d", "#2980b9", "#e67e22", "#27ae60"]
+    colors = ["#7f8c8d", "#2980b9", "#8e44ad", "#e67e22", "#27ae60"]
 
     fig, ax = plt.subplots(figsize=(8, 5))
     bars = ax.bar(algos, means, yerr=stds, capsize=5, color=colors[:len(algos)], alpha=0.9)
@@ -517,7 +577,7 @@ def plot_convergence_curves(convergence_rows):
     plt.close(fig)
 
 
-def plot_route_map(instance, eval_result, filename):
+def plot_route_map(instance, eval_result, filename, algo_name="Best"):
     fig, ax = plt.subplots(figsize=(8, 8))
 
     coords = {instance.depot.customer_id: (instance.depot.x, instance.depot.y)}
@@ -569,7 +629,7 @@ def plot_route_map(instance, eval_result, filename):
     ax.set_xlabel("X Coordinate")
     ax.set_ylabel("Y Coordinate")
     ax.set_title(
-        f"Best MA Routes (Seed {instance.seed}) | "
+        f"Best {algo_name} Routes (Seed {instance.seed}) | "
         f"Cost={eval_result.cost:.4f}, Feasible={eval_result.feasible}"
     )
     ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left", fontsize=8)
@@ -580,6 +640,11 @@ def plot_route_map(instance, eval_result, filename):
 
 
 def generate_all_plots(summary_rows, convergence_rows, best_solutions):
+    _plot_metric_bar(
+        summary_rows, "cost_mean", "cost_std",
+        "Normalized Total Cost", "Total Cost Comparison",
+        "cost_comparison.png",
+    )
     _plot_metric_bar(
         summary_rows, "distance_mean", "distance_std",
         "Total Travel Distance", "Travel Distance Comparison",
@@ -602,8 +667,10 @@ def generate_all_plots(summary_rows, convergence_rows, best_solutions):
     )
     plot_convergence_curves(convergence_rows)
 
-    for inst_seed, (inst, best_eval) in best_solutions.items():
-        plot_route_map(inst, best_eval, f"route_map_seed_{inst_seed}.png")
+    for inst_seed, (inst, best_eval, winner_name) in best_solutions.items():
+        plot_route_map(
+            inst, best_eval, f"route_map_seed_{inst_seed}.png", algo_name=winner_name
+        )
 
 
 def run_all_experiments(num_runs=None, base_seed=None, run_equal_budget=True,
@@ -625,12 +692,27 @@ def run_all_experiments(num_runs=None, base_seed=None, run_equal_budget=True,
         else run_scalability
     )
 
-    print("=== 1. Running Main Experiments (NN, Greedy, GA, MA) ===")
+    print("=== 1. Running Main Experiments (NN, Greedy, CW, GA, MA) ===")
     raw_rows, convergence_rows, best_solutions = run_main_experiments(
         num_runs=num_runs, base_seed=base
     )
     summary_rows = summarize_results(raw_rows)
     wilcoxon_rows = compute_wilcoxon_comparison(raw_rows)
+
+    if summary_rows:
+        print("\n--- Overall Summary Across All 5 Algorithms ---")
+        for row in summary_rows:
+            print(
+                f"{row['algorithm']:<7} | feasible={row['feasible_rate']*100:5.1f}% | "
+                f"mean_cost={row['cost_mean']:.4f} | best_cost={row['cost_best']:.4f}"
+            )
+        overall_best = min(
+            summary_rows, key=lambda r: (-r["feasible_rate"], r["cost_mean"])
+        )
+        print(
+            f"--> OVERALL BEST: {overall_best['algorithm']} "
+            f"(mean_cost={overall_best['cost_mean']:.4f}, best_cost={overall_best['cost_best']:.4f})\n"
+        )
 
     _save_csv(config.RESULTS_CSV_DIR / "raw_runs.csv", raw_rows)
     _save_csv(config.RESULTS_CSV_DIR / "comparison_table.csv", summary_rows)
@@ -641,6 +723,15 @@ def run_all_experiments(num_runs=None, base_seed=None, run_equal_budget=True,
         print("=== 2. Running Equal-Budget Comparison (GA vs MA) ===")
         eb_rows = run_equal_budget_experiment(num_runs=min(num_runs, 10), base_seed=base)
         _save_csv(config.RESULTS_CSV_DIR / "equal_budget_comparison.csv", eb_rows)
+        if eb_rows:
+            eb_df = pd.DataFrame(eb_rows)
+            for algo in ("GA_EqualBudget", "MA_EqualBudget"):
+                sub = eb_df[eb_df["algorithm"] == algo]
+                if not sub.empty:
+                    print(
+                        f"{algo:<15} | feasible={sub['feasible'].mean()*100:5.1f}% | "
+                        f"mean_cost={sub['cost'].mean():.4f} | mean_evals={sub['evaluations'].mean():.1f}"
+                    )
 
     if run_param_study:
         print("=== 3. Running Parameter Study ===")

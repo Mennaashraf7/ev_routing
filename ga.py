@@ -360,9 +360,10 @@ if __name__ == "__main__":
 
     config.validate_config()
     inst = create_problem_instance(config.INSTANCE_RANDOM_SEEDS[0])
-    res = run_ga(inst, seed=config.ALGORITHM_RUN_BASE_SEED)
+    run_seed = random.SystemRandom().randint(1000, 999999)
+    res = run_ga(inst, seed=run_seed)
     r = res.best.result
-    print(f"gens={res.generations} evals={res.evaluations} time={res.runtime:.1f}s")
+    print(f"seed={run_seed} gens={res.generations} evals={res.evaluations} time={res.runtime:.1f}s")
     print(f"best cost={r.cost:.4f} feasible={r.feasible} "
           f"T={r.travel_time:.1f} E={r.energy:.1f} C={r.charging_time:.1f} "
           f"violations={r.violations.total}")

@@ -75,13 +75,16 @@ OBJECTIVE_WEIGHTS = {
 }
 
 # Initial penalty values. Calibrate before final experiments.
+INFEASIBLE_BASE_PENALTY = 10.0
+
 PENALTIES = {
-    "late_time_unit": 1000.0,
-    "capacity_unit": 1000.0,
-    "battery_reserve_energy_unit": 1000.0,
-    "missing_customer": 10000.0,
-    "unreachable_charging_stop": 10000.0,
-    "invalid_charging_station": 10000.0,
+    "late_time_unit": 0.5,
+    "capacity_unit": 0.5,
+    "battery_reserve_energy_unit": 2.0,
+    "missing_customer": 50.0,
+    "unreachable_charging_stop": 50.0,
+    "invalid_charging_station": 50.0,
+    "extra_vehicle": 50.0,
 }
 
 
