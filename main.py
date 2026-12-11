@@ -15,6 +15,12 @@ def run_single_demo(seed=1, algo="all", base_seed=None):
     print(f"Demo Base Seed: {base}")
     inst = create_problem_instance(seed)
     nn_res, greedy_res, refs = baselines.run_baselines(inst)
+    cw_res = baselines.clarke_wright_savings(inst, refs=refs, allow_charging=True)
+    seed_chromosomes = [
+        baselines.to_chromosome(nn_res, inst),
+        baselines.to_chromosome(greedy_res, inst),
+        baselines.to_chromosome(cw_res, inst),
+    ]
 
     if algo in ("nn", "all"):
         print("\n--- Nearest Neighbour ---")
@@ -26,12 +32,13 @@ def run_single_demo(seed=1, algo="all", base_seed=None):
 
     if algo in ("cw", "all"):
         print("\n--- Clarke-Wright Savings (CW) ---")
-        cw_res = baselines.clarke_wright_savings(inst, refs=refs, allow_charging=True)
         print(ev.format_solution(cw_res))
 
     if algo in ("ga", "all"):
         print("\n--- Genetic Algorithm (GA) ---")
-        ga_out = ga.run_ga(inst, seed=base, refs=refs)
+        ga_out = ga.run_ga(
+            inst, seed=base, refs=refs, initial_chromosomes=seed_chromosomes
+        )
         ga_eval = ev.evaluate(
             ga_out.best.chromosome,
             inst,
@@ -43,7 +50,9 @@ def run_single_demo(seed=1, algo="all", base_seed=None):
 
     if algo in ("ma", "all"):
         print("\n--- Memetic Algorithm (MA) ---")
-        ma_out = local_search.run_ma(inst, seed=base, refs=refs)
+        ma_out = local_search.run_ma(
+            inst, seed=base, refs=refs, initial_chromosomes=seed_chromosomes
+        )
         ma_eval = ev.evaluate(
             ma_out.best.chromosome,
             inst,

@@ -1,27 +1,24 @@
 from dataclasses import dataclass
-
 import config
 import evaluator as ev
 import ga
 from evaluator import SEPARATOR, NO_STOP
 
 COST_EPS = 1e-12   # a move must improve cost by more than this
-DEFAULT_LS_FRACTION = 0.10
-DEFAULT_MAX_EVALS_PER_INDIVIDUAL = 30
+DEFAULT_MAX_EVALS_PER_INDIVIDUAL = 60   # implementation choice, see module docstring
 
 
-# 1. Settings (empirically tuned for fair comparison with GA)
+# 1. Settings (implementation choices; read from config.py when present)
 
 def default_ls_params():
-    # Original values (fraction=0.25, max_evals=60) burned ~720 LS evals per
-    # generation, limiting the MA to 3-5 generations per 3000-eval budget vs
-    # GA's 60+. The GA loop was effectively starved. The tuned values below
-    # keep MA as "GA + light polish" (classical MA), leaving ~20 generations
-    # per 3000 evals — enough evolution to compete fairly with GA.
-    # Override per-run: run_ma(ls_params={"fraction": ..., "max_evals_per_individual": ...})
     return {
-        "fraction": DEFAULT_LS_FRACTION,
-        "max_evals_per_individual": DEFAULT_MAX_EVALS_PER_INDIVIDUAL,
+        # brief + config.py: 20% of the offspring get local search
+        "fraction": config.MA_LOCAL_SEARCH_FRACTION,
+        # implementation choice (NOT in the brief): cap on evaluations spent on
+        # ONE individual per generation (None = no cap). Overridable via
+        # config.MA_LS_MAX_EVALS_PER_INDIVIDUAL or run_ma(ls_params=...).
+        "max_evals_per_individual": getattr(config, "MA_LS_MAX_EVALS_PER_INDIVIDUAL",
+                                            DEFAULT_MAX_EVALS_PER_INDIVIDUAL),
     }
 
 
@@ -42,62 +39,21 @@ def route_segments(sequence):
     return segments
 
 
-def _intra_route_pairs(sequence):
-    """2-opt moves: (a, b) both inside the SAME route."""
+def two_opt_moves(sequence):
+    """All (a, b), a < b, positions inside the SAME route. The move reverses
+    sequence[a..b]. Separators are never moved or crossed, so routes keep
+    their members and every customer stays exactly once."""
     return [(a, b)
             for s, e in route_segments(sequence)
             for a in range(s, e - 1)
             for b in range(a + 1, e)]
 
 
-def _relocate_moves(sequence):
-    """Inter-route relocate: (i, cidx, j, pos) = move routes[i][cidx] to routes[j][pos]."""
-    routes = ev.split_routes(sequence)
-    moves = []
-    for i, r_i in enumerate(routes):
-        if not r_i:
-            continue
-        for j, r_j in enumerate(routes):
-            if i == j:
-                continue
-            for cidx in range(len(r_i)):
-                for pos in range(len(r_j) + 1):
-                    moves.append((i, cidx, j, pos))
-    return moves
-
-
-def _swap_moves(sequence):
-    """Inter-route swap: (i, cidx_a, j, cidx_b) = swap two customers between routes."""
-    routes = ev.split_routes(sequence)
-    moves = []
-    for i in range(len(routes)):
-        for j in range(i + 1, len(routes)):
-            for a in range(len(routes[i])):
-                for b in range(len(routes[j])):
-                    moves.append((i, a, j, b))
-    return moves
-
-
-def _rebuild_sequence(routes, target_len):
-    seq = []
-    for k, r in enumerate(routes):
-        if k > 0:
-            seq.append(SEPARATOR)
-        seq.extend(r)
-    while len(seq) < target_len:
-        seq.append(SEPARATOR)
-    return seq[:target_len]
-
-
-def _clear_route_genes(chromosome, *routes):
-    for r in routes:
-        for cid in r:
-            chromosome.charge_before[cid] = NO_STOP
-            chromosome.charge_return[cid] = NO_STOP
-
-
 def apply_two_opt(chromosome, a, b):
-    """Reverse sequence[a..b] inside one route."""
+    """Return a NEW chromosome with sequence[a..b] reversed.
+    Charging genes of every customer in the changed route are cleared
+    (NO_STOP) so the decoder rebuilds the charging stops for the new order
+    (brief: 'charging stops are rebuilt after the route change')."""
     new = chromosome.copy()
     seq = new.sequence
     s = a
@@ -111,38 +67,6 @@ def apply_two_opt(chromosome, a, b):
         new.charge_before[cid] = NO_STOP
         new.charge_return[cid] = NO_STOP
     return new
-
-
-def apply_relocate(chromosome, i, cidx, j, pos):
-    """Move routes[i][cidx] into routes[j] at position pos."""
-    new = chromosome.copy()
-    routes = ev.split_routes(new.sequence)
-    cid = routes[i].pop(cidx)
-    routes[j].insert(pos, cid)
-    new.sequence = _rebuild_sequence(routes, len(chromosome.sequence))
-    _clear_route_genes(new, routes[i], routes[j])
-    return new
-
-
-def apply_swap(chromosome, i, cidx_a, j, cidx_b):
-    """Swap routes[i][cidx_a] with routes[j][cidx_b]."""
-    new = chromosome.copy()
-    routes = ev.split_routes(new.sequence)
-    routes[i][cidx_a], routes[j][cidx_b] = routes[j][cidx_b], routes[i][cidx_a]
-    new.sequence = _rebuild_sequence(routes, len(chromosome.sequence))
-    _clear_route_genes(new, routes[i], routes[j])
-    return new
-
-
-def _apply_move(chromosome, move):
-    kind = move[0]
-    if kind == "2opt":
-        return apply_two_opt(chromosome, move[1], move[2])
-    if kind == "relocate":
-        return apply_relocate(chromosome, move[1], move[2], move[3], move[4])
-    if kind == "swap":
-        return apply_swap(chromosome, move[1], move[2], move[3], move[4])
-    raise ValueError(f"Unknown move kind: {kind}")
 
 
 # 3. Acceptance rule
@@ -176,63 +100,36 @@ class LSStats:
 
 def two_opt(individual, instance, refs=None, rng=None, max_evals=None):
     """
-    Variable-neighborhood descent. Tries cheap moves first, escalates:
-      1. 2-opt (intra-route reverse)
-      2. inter-route relocate (move one customer to another route)
-      3. inter-route swap (swap two customers between routes)
-    If any phase finds an improvement, restart from phase 1.
-    Stops on no improvement or max_evals.
+    First-improvement 2-opt. Every candidate is decoded and fully
+    re-evaluated with the shared evaluator (charging stops rebuilt, battery /
+    time windows / capacity checked). The loop stops when no move improves
+    or `max_evals` evaluations were spent. Each candidate counts as one
+    fitness evaluation (evaluator counter).
+    Returns (new Individual, LSStats); the input individual is not modified.
     """
     best = individual
     stats = LSStats(cost_before=individual.cost)
-
-    def try_phase(moves):
-        nonlocal best
+    improved = True
+    while improved:
+        improved = False
+        moves = two_opt_moves(best.chromosome.sequence)
         if rng is not None:
             rng.shuffle(moves)
-        for move in moves:
+        for a, b in moves:
             if max_evals is not None and stats.evaluations >= max_evals:
-                return "budget"
-            candidate = _apply_move(best.chromosome, move)
+                stats.cost_after = best.cost
+                return best, stats
+            candidate = apply_two_opt(best.chromosome, a, b)
             result = ev.evaluate(candidate, instance, refs=refs, record_visits=False)
             stats.evaluations += 1
             if accept_move(best.result, result):
+                # store the chromosome with the rebuilt stops written into its genes
                 best = ga.Individual(result.repaired_chromosome, result)
                 stats.improvements += 1
-                return "improved"
-        return "no_improvement"
-
-    while True:
-        # Phase 1: 2-opt
-        outcome = try_phase([("2opt", a, b)
-                             for a, b in _intra_route_pairs(best.chromosome.sequence)])
-        if outcome == "budget":
-            stats.cost_after = best.cost
-            return best, stats
-        if outcome == "improved":
-            continue
-
-        # Phase 2: relocate
-        outcome = try_phase([("relocate", i, cidx, j, pos)
-                             for i, cidx, j, pos in _relocate_moves(best.chromosome.sequence)])
-        if outcome == "budget":
-            stats.cost_after = best.cost
-            return best, stats
-        if outcome == "improved":
-            continue
-
-        # Phase 3: swap
-        outcome = try_phase([("swap", i, a, j, b)
-                             for i, a, j, b in _swap_moves(best.chromosome.sequence)])
-        if outcome == "budget":
-            stats.cost_after = best.cost
-            return best, stats
-        if outcome == "improved":
-            continue
-
-        # No phase found any improvement
-        stats.cost_after = best.cost
-        return best, stats
+                improved = True
+                break
+    stats.cost_after = best.cost
+    return best, stats
 
 
 # 5. MA local-search phase (offspring_hook for ga.run_ga)

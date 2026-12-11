@@ -52,10 +52,18 @@ def _build_run_row(instance_seed, algorithm, run_id, run_seed, eval_result,
 
 
 def run_main_experiments(seeds=None, num_runs=None, base_seed=None, ga_params=None,
-                         ma_params=None, ls_params=None):
+                         ma_params=None, ls_params=None, eval_budget=8000):
     seeds = seeds or config.INSTANCE_RANDOM_SEEDS
     num_runs = num_runs if num_runs is not None else config.EXPERIMENT_RUNS_PER_INSTANCE
     base = _resolve_base_seed(base_seed)
+
+    g_params = {"max_evaluations": eval_budget}
+    if ga_params:
+        g_params.update(ga_params)
+
+    m_params = {"max_evaluations": eval_budget}
+    if ma_params:
+        m_params.update(ma_params)
 
     raw_rows = []
     convergence_rows = []
@@ -111,7 +119,7 @@ def run_main_experiments(seeds=None, num_runs=None, base_seed=None, ga_params=No
                 inst,
                 seed=run_seed,
                 refs=refs,
-                params=ga_params,
+                params=g_params,
                 initial_chromosomes=seed_chromosomes,
             )
             raw_rows.append(
@@ -144,7 +152,7 @@ def run_main_experiments(seeds=None, num_runs=None, base_seed=None, ga_params=No
                 inst,
                 seed=run_seed,
                 refs=refs,
-                params=ma_params,
+                params=m_params,
                 initial_chromosomes=seed_chromosomes,
                 ls_params=ls_params,
             )
@@ -492,6 +500,11 @@ def run_scalability_50_customers(num_runs=5, base_seed=None):
 
     nn_res, greedy_res, refs = baselines.run_baselines(inst_50)
     cw_res = baselines.clarke_wright_savings(inst_50, refs=refs, allow_charging=True)
+    seed_chromosomes = [
+        baselines.to_chromosome(nn_res, inst_50),
+        baselines.to_chromosome(greedy_res, inst_50),
+        baselines.to_chromosome(cw_res, inst_50),
+    ]
     rows = [
         _build_run_row(50, "NN_50", 0, 50, nn_res),
         _build_run_row(50, "Greedy_50", 0, 50, greedy_res),
@@ -500,8 +513,8 @@ def run_scalability_50_customers(num_runs=5, base_seed=None):
 
     for run_idx in range(num_runs):
         run_seed = base + 9000 + run_idx
-        ga_out = ga.run_ga(inst_50, seed=run_seed, refs=refs)
-        ma_out = local_search.run_ma(inst_50, seed=run_seed, refs=refs)
+        ga_out = ga.run_ga(inst_50, seed=run_seed, refs=refs, initial_chromosomes=seed_chromosomes)
+        ma_out = local_search.run_ma(inst_50, seed=run_seed, refs=refs, initial_chromosomes=seed_chromosomes)
         rows.append(
             _build_run_row(
                 50, "GA_50", run_idx + 1, run_seed, ga_out.best.result,
