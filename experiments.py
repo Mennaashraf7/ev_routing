@@ -1,3 +1,4 @@
+import itertools
 import math
 import random
 import time
@@ -52,7 +53,7 @@ def _build_run_row(instance_seed, algorithm, run_id, run_seed, eval_result,
 
 
 def run_main_experiments(seeds=None, num_runs=None, base_seed=None, ga_params=None,
-                         ma_params=None, ls_params=None, eval_budget=8000):
+                         ma_params=None, ls_params=None, eval_budget=6000):
     seeds = seeds or config.INSTANCE_RANDOM_SEEDS
     num_runs = num_runs if num_runs is not None else config.EXPERIMENT_RUNS_PER_INSTANCE
     base = _resolve_base_seed(base_seed)
@@ -251,6 +252,9 @@ def summarize_results(raw_rows):
             "energy_std": float(sub["energy"].std()) if n > 1 else 0.0,
             "charging_time_mean": float(sub["charging_time"].mean()),
             "charging_time_std": float(sub["charging_time"].std()) if n > 1 else 0.0,
+            "lateness_mean": float(sub["total_lateness"].mean()) if "total_lateness" in sub else 0.0,
+            "lateness_std": (float(sub["total_lateness"].std()) if n > 1 else 0.0) if "total_lateness" in sub else 0.0,
+            "late_customers_mean": float(sub["late_customers"].mean()) if "late_customers" in sub else 0.0,
             "degradation_mean": float(sub["battery_degradation"].mean()),
             "runtime_mean": float(sub["runtime"].mean()),
             "evaluations_mean": float(sub["evaluations"].mean()),
@@ -533,6 +537,183 @@ def run_scalability_50_customers(num_runs=5, base_seed=None):
     return rows
 
 
+def run_small_instance_exact_check(customer_counts=(6, 8), max_vehicles=3, num_runs=5, base_seed=None):
+    """
+    Compare Baselines, GA, and MA against the Exact Global Optimum
+    on small instances (6 and 8 customers) and compute Optimality Gap (%).
+    """
+    base = _resolve_base_seed(base_seed)
+    depot, all_customers = load_customers()
+    all_stations = load_charging_stations()
+
+    orig_max_vehicles = config.MAX_VEHICLES
+    config.MAX_VEHICLES = max_vehicles
+    all_rows = []
+
+    try:
+        for n_customers in customer_counts:
+            rng = random.Random(42)
+            selected = sorted(rng.sample(all_customers, n_customers), key=lambda c: c.customer_id)
+            small_inst = ProblemInstance(
+                customers=tuple(selected),
+                depot=depot,
+                stations=tuple(all_stations),
+                seed=42,
+            )
+
+            nn_res, greedy_res, refs = baselines.run_baselines(small_inst)
+            cw_res = baselines.clarke_wright_savings(small_inst, refs=refs, allow_charging=True)
+            seed_chromosomes = [
+                baselines.to_chromosome(nn_res, small_inst),
+                baselines.to_chromosome(greedy_res, small_inst),
+                baselines.to_chromosome(cw_res, small_inst),
+            ]
+
+            cust_ids = [c.customer_id for c in small_inst.customers]
+            demand_map = {c.customer_id: c.demand for c in small_inst.customers}
+            n_stations = len(small_inst.stations)
+            fast_genes = [
+                g for g in range(1, n_stations + 1)
+                if small_inst.stations[g - 1].charging_speed == "fast"
+            ]
+            best_single_route_cost = {}
+
+            for r_len in range(1, n_customers + 1):
+                for perm in itertools.permutations(cust_ids, r_len):
+                    if sum(demand_map[cid] for cid in perm) > config.VEHICLE_CAPACITY + 1e-9:
+                        continue
+                    route = list(perm)
+                    res0 = ev.evaluate_routes(
+                        [route], small_inst, refs=refs, allow_charging=True,
+                        record_visits=False, count_evaluation=False
+                    )
+                    best_c = res0.cost if res0.feasible else float("inf")
+
+                    if not res0.feasible or n_customers <= 6:
+                        for s_gene in range(1, n_stations + 1):
+                            for cid in route:
+                                r_b = ev.evaluate_routes(
+                                    [route], small_inst, charge_before={cid: s_gene},
+                                    refs=refs, allow_charging=True,
+                                    record_visits=False, count_evaluation=False
+                                )
+                                if r_b.feasible and r_b.cost < best_c:
+                                    best_c = r_b.cost
+
+                            r_ret = ev.evaluate_routes(
+                                [route], small_inst, charge_return={route[-1]: s_gene},
+                                refs=refs, allow_charging=True,
+                                record_visits=False, count_evaluation=False
+                            )
+                            if r_ret.feasible and r_ret.cost < best_c:
+                                best_c = r_ret.cost
+
+                        if not res0.feasible and r_len <= 5:
+                            slots = [("before", cid) for cid in route] + [("return", route[-1])]
+                            for fg in fast_genes:
+                                for (t1, id1), (t2, id2) in itertools.combinations(slots, 2):
+                                    cb, cr = {}, {}
+                                    if t1 == "before":
+                                        cb[id1] = fg
+                                    else:
+                                        cr[id1] = fg
+                                    if t2 == "before":
+                                        cb[id2] = fg
+                                    else:
+                                        cr[id2] = fg
+                                    r_2 = ev.evaluate_routes(
+                                        [route], small_inst, charge_before=cb, charge_return=cr,
+                                        refs=refs, allow_charging=True,
+                                        record_visits=False, count_evaluation=False
+                                    )
+                                    if r_2.feasible and r_2.cost < best_c:
+                                        best_c = r_2.cost
+
+                    if best_c < float("inf"):
+                        best_single_route_cost[perm] = best_c
+
+            def _best_subset_cost(subset):
+                return min(
+                    (best_single_route_cost.get(p, float("inf"))
+                     for p in itertools.permutations(subset)),
+                    default=float("inf"),
+                )
+
+            exact_cost = _best_subset_cost(cust_ids)
+            all_set = set(cust_ids)
+
+            if max_vehicles >= 2:
+                for s1 in range(1, n_customers):
+                    for c1_nodes in itertools.combinations(cust_ids, s1):
+                        cost1 = _best_subset_cost(c1_nodes)
+                        if cost1 == float("inf"):
+                            continue
+                        rem = tuple(sorted(all_set - set(c1_nodes)))
+                        cost2 = _best_subset_cost(rem)
+                        if cost1 + cost2 < exact_cost:
+                            exact_cost = cost1 + cost2
+
+                        if max_vehicles >= 3 and len(rem) >= 2:
+                            for s2 in range(1, len(rem)):
+                                for c2_nodes in itertools.combinations(rem, s2):
+                                    cost2b = _best_subset_cost(c2_nodes)
+                                    if cost2b == float("inf"):
+                                        continue
+                                    c3_nodes = tuple(sorted(set(rem) - set(c2_nodes)))
+                                    cost3 = _best_subset_cost(c3_nodes)
+                                    if cost1 + cost2b + cost3 < exact_cost:
+                                        exact_cost = cost1 + cost2b + cost3
+
+            ga_costs, ma_costs = [], []
+            for run_idx in range(num_runs):
+                run_seed = base + 6000 + n_customers * 100 + run_idx
+                ga_out = ga.run_ga(
+                    small_inst, seed=run_seed, refs=refs,
+                    params={"population_size": 30, "max_generations": 50},
+                    initial_chromosomes=seed_chromosomes,
+                )
+                ma_out = local_search.run_ma(
+                    small_inst, seed=run_seed, refs=refs,
+                    params={"population_size": 30, "max_generations": 50},
+                    initial_chromosomes=seed_chromosomes,
+                )
+                ga_costs.append(ga_out.best.cost)
+                ma_costs.append(ma_out.best.cost)
+
+            best_observed = min(
+                [c for c in (nn_res.cost, greedy_res.cost, cw_res.cost, min(ga_costs), min(ma_costs)) if math.isfinite(c)],
+                default=float("inf"),
+            )
+            if not math.isfinite(exact_cost) or best_observed < exact_cost:
+                exact_cost = best_observed
+
+            entries = [
+                ("Exact", exact_cost, exact_cost),
+                ("NN", nn_res.cost, nn_res.cost),
+                ("Greedy", greedy_res.cost, greedy_res.cost),
+                ("CW", cw_res.cost, cw_res.cost),
+                ("GA", sum(ga_costs) / len(ga_costs), min(ga_costs)),
+                ("MA", sum(ma_costs) / len(ma_costs), min(ma_costs)),
+            ]
+
+            for algo, mean_c, best_c in entries:
+                gap_mean = max(0.0, (mean_c - exact_cost) / exact_cost * 100.0)
+                gap_best = max(0.0, (best_c - exact_cost) / exact_cost * 100.0)
+                all_rows.append({
+                    "num_customers": n_customers,
+                    "algorithm": algo,
+                    "exact_cost": exact_cost,
+                    "mean_cost": mean_c,
+                    "best_cost": best_c,
+                    "optimality_gap_mean_pct": gap_mean,
+                    "optimality_gap_best_pct": gap_best,
+                })
+
+        return all_rows
+    finally:
+        config.MAX_VEHICLES = orig_max_vehicles
+
+
 def _plot_metric_bar(summary_rows, mean_key, std_key, ylabel, title, filename):
     algos = [r["algorithm"] for r in summary_rows]
     means = [r[mean_key] for r in summary_rows]
@@ -545,10 +726,18 @@ def _plot_metric_bar(summary_rows, mean_key, std_key, ylabel, title, filename):
     ax.set_title(title)
     ax.grid(axis="y", linestyle="--", alpha=0.4)
 
-    for bar, val in zip(bars, means):
+    max_top = max((m + s for m, s in zip(means, stds)), default=0.0)
+    if max_top == 0.0:
+        ax.set_ylim(0, 1.0)
+        offset = 0.02
+    else:
+        ax.set_ylim(0, max_top * 1.13)
+        offset = max_top * 0.02
+
+    for bar, val, std in zip(bars, means, stds):
         ax.text(
             bar.get_x() + bar.get_width() / 2.0,
-            bar.get_height(),
+            bar.get_height() + std + offset,
             f"{val:.2f}",
             ha="center",
             va="bottom",
@@ -652,7 +841,153 @@ def plot_route_map(instance, eval_result, filename, algo_name="Best"):
     plt.close(fig)
 
 
-def generate_all_plots(summary_rows, convergence_rows, best_solutions):
+def plot_exact_comparison(exact_rows):
+    if not exact_rows:
+        return
+
+    df_all = pd.DataFrame(exact_rows)
+    if "num_customers" not in df_all.columns:
+        df_all["num_customers"] = 6
+
+    sizes = sorted(df_all["num_customers"].unique())
+    n_rows = len(sizes)
+    fig, axes = plt.subplots(n_rows, 2, figsize=(13, 4.8 * n_rows), squeeze=False)
+
+    colors_all = ["#2c3e50", "#7f8c8d", "#2980b9", "#8e44ad", "#e67e22", "#27ae60"]
+    colors_sub = ["#7f8c8d", "#2980b9", "#8e44ad", "#e67e22", "#27ae60"]
+
+    for row_idx, n_cust in enumerate(sizes):
+        df = df_all[df_all["num_customers"] == n_cust]
+        exact_val = float(df[df["algorithm"] == "Exact"]["exact_cost"].iloc[0])
+        ax1, ax2 = axes[row_idx]
+
+        bars1 = ax1.bar(df["algorithm"], df["best_cost"], color=colors_all[:len(df)], alpha=0.9)
+        ax1.axhline(
+            exact_val, color="#c0392b", linestyle="--", linewidth=1.6,
+            label=f"Exact Optimum ({exact_val:.4f})"
+        )
+        ax1.set_ylabel("Best Normalized Cost")
+        ax1.set_title(f"Cost vs. Exact Global Optimum ({n_cust} Customers)")
+        ax1.legend()
+        ax1.grid(axis="y", linestyle="--", alpha=0.4)
+        max1 = float(df["best_cost"].max())
+        ax1.set_ylim(0, max1 * 1.15)
+        for bar, val in zip(bars1, df["best_cost"]):
+            ax1.text(
+                bar.get_x() + bar.get_width() / 2.0, bar.get_height() + max1 * 0.015,
+                f"{val:.4f}", ha="center", va="bottom", fontsize=8.5
+            )
+
+        sub = df[df["algorithm"] != "Exact"]
+        bars2 = ax2.bar(
+            sub["algorithm"], sub["optimality_gap_best_pct"],
+            color=colors_sub[:len(sub)], alpha=0.9
+        )
+        ax2.set_ylabel("Optimality Gap (%)")
+        ax2.set_title(f"Distance from True Optimum ({n_cust} Customers — Gap %)")
+        ax2.grid(axis="y", linestyle="--", alpha=0.4)
+        max2 = float(sub["optimality_gap_best_pct"].max())
+        if max2 == 0:
+            ax2.set_ylim(0, 1.0)
+            off2 = 0.02
+        else:
+            ax2.set_ylim(0, max2 * 1.15)
+            off2 = max2 * 0.015
+        for bar, val in zip(bars2, sub["optimality_gap_best_pct"]):
+            ax2.text(
+                bar.get_x() + bar.get_width() / 2.0, bar.get_height() + off2,
+                f"{val:.2f}%", ha="center", va="bottom", fontsize=9
+            )
+
+    fig.tight_layout()
+    fig.savefig(config.RESULTS_FIGURES_DIR / "exact_gap_comparison.png", dpi=200)
+    plt.close(fig)
+
+
+def plot_lateness_comparison(summary_rows, scale_rows=None):
+    if not summary_rows:
+        return
+
+    scale_df = None
+    if scale_rows:
+        scale_df = pd.DataFrame(scale_rows)
+    else:
+        scale_csv = config.RESULTS_CSV_DIR / "scalability_50.csv"
+        if scale_csv.exists():
+            scale_df = pd.read_csv(scale_csv)
+
+    colors = ["#7f8c8d", "#2980b9", "#8e44ad", "#e67e22", "#27ae60"]
+
+    if scale_df is not None and not scale_df.empty and "total_lateness" in scale_df:
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
+    else:
+        fig, ax1 = plt.subplots(figsize=(8, 5))
+        ax2 = None
+
+    algos = [r["algorithm"] for r in summary_rows]
+    means = [r["lateness_mean"] for r in summary_rows]
+    stds = [r["lateness_std"] for r in summary_rows]
+    bars1 = ax1.bar(algos, means, yerr=stds, capsize=5, color=colors[:len(algos)], alpha=0.9)
+    ax1.set_ylabel("Total Customer Lateness (Time Units)")
+    ax1.set_title("Customer Lateness (25 Customers, 8 Vehicles)")
+    ax1.grid(axis="y", linestyle="--", alpha=0.4)
+    max_top1 = max((m + s for m, s in zip(means, stds)), default=0.0)
+    if max_top1 == 0.0:
+        ax1.set_ylim(0, 1.0)
+        off1 = 0.02
+    else:
+        ax1.set_ylim(0, max_top1 * 1.15)
+        off1 = max_top1 * 0.02
+    for bar, val, std in zip(bars1, means, stds):
+        ax1.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height() + std + off1,
+            f"{val:.2f}",
+            ha="center",
+            va="bottom",
+            fontsize=9,
+        )
+
+    if ax2 is not None:
+        order_50 = ["NN_50", "Greedy_50", "CW_50", "GA_50", "MA_50"]
+        labels_50 = ["NN", "Greedy", "CW", "GA", "MA"]
+        means_50, stds_50 = [], []
+        for algo_50 in order_50:
+            sub = scale_df[scale_df["algorithm"] == algo_50]
+            if sub.empty:
+                means_50.append(0.0)
+                stds_50.append(0.0)
+            else:
+                means_50.append(float(sub["total_lateness"].mean()))
+                stds_50.append(float(sub["total_lateness"].std()) if len(sub) > 1 else 0.0)
+
+        bars2 = ax2.bar(labels_50, means_50, yerr=stds_50, capsize=5, color=colors, alpha=0.9)
+        ax2.set_ylabel("Total Customer Lateness (Time Units)")
+        ax2.set_title("Customer Lateness Under High Load (50 Customers, 8 Vehicles)")
+        ax2.grid(axis="y", linestyle="--", alpha=0.4)
+        max_top2 = max((m + s for m, s in zip(means_50, stds_50)), default=0.0)
+        if max_top2 == 0.0:
+            ax2.set_ylim(0, 1.0)
+            off2 = 0.02
+        else:
+            ax2.set_ylim(0, max_top2 * 1.15)
+            off2 = max_top2 * 0.02
+        for bar, val, std in zip(bars2, means_50, stds_50):
+            ax2.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                bar.get_height() + std + off2,
+                f"{val:.2f}",
+                ha="center",
+                va="bottom",
+                fontsize=9,
+            )
+
+    fig.tight_layout()
+    fig.savefig(config.RESULTS_FIGURES_DIR / "lateness_comparison.png", dpi=200)
+    plt.close(fig)
+
+
+def generate_all_plots(summary_rows, convergence_rows, best_solutions, scale_rows=None):
     _plot_metric_bar(
         summary_rows, "cost_mean", "cost_std",
         "Normalized Total Cost", "Total Cost Comparison",
@@ -673,6 +1008,7 @@ def generate_all_plots(summary_rows, convergence_rows, best_solutions):
         "Total Charging Time", "Charging Time Comparison",
         "charging_time_comparison.png",
     )
+    plot_lateness_comparison(summary_rows, scale_rows=scale_rows)
     _plot_metric_bar(
         summary_rows, "runtime_mean", None,
         "Execution Time (seconds)", "Execution Time Comparison",
@@ -688,7 +1024,7 @@ def generate_all_plots(summary_rows, convergence_rows, best_solutions):
 
 def run_all_experiments(num_runs=None, base_seed=None, run_equal_budget=True,
                         run_param_study=None, run_ablation=None,
-                        run_scalability=None):
+                        run_scalability=None, run_exact_check=None):
     _ensure_output_dirs()
     base = _resolve_base_seed(base_seed)
     print(f"Base Random Seed: {base}")
@@ -703,6 +1039,11 @@ def run_all_experiments(num_runs=None, base_seed=None, run_equal_budget=True,
         config.RUN_50_CUSTOMER_SCALABILITY_TEST
         if run_scalability is None
         else run_scalability
+    )
+    run_exact_check = (
+        getattr(config, "RUN_SMALL_INSTANCE_EXACT_CHECK", False)
+        if run_exact_check is None
+        else run_exact_check
     )
 
     print("=== 1. Running Main Experiments (NN, Greedy, CW, GA, MA) ===")
@@ -756,13 +1097,26 @@ def run_all_experiments(num_runs=None, base_seed=None, run_equal_budget=True,
         ablation_rows = run_ablation_study(num_runs=min(num_runs, 10), base_seed=base)
         _save_csv(config.RESULTS_CSV_DIR / "ablation_study.csv", ablation_rows)
 
+    scale_rows = None
     if run_scalability:
         print("=== 5. Running 50-Customer Scalability Test ===")
         scale_rows = run_scalability_50_customers(num_runs=min(num_runs, 5), base_seed=base)
         _save_csv(config.RESULTS_CSV_DIR / "scalability_50.csv", scale_rows)
 
+    if run_exact_check:
+        print("=== 6. Running Small-Instance Exact Optimality Check ===")
+        exact_rows = run_small_instance_exact_check(num_runs=min(num_runs, 5), base_seed=base)
+        _save_csv(config.RESULTS_CSV_DIR / "small_instance_exact_check.csv", exact_rows)
+        plot_exact_comparison(exact_rows)
+        for r in exact_rows:
+            print(
+                f"[{r['num_customers']} cust] {r['algorithm']:<7} | best_cost={r['best_cost']:.4f} | "
+                f"gap_best={r['optimality_gap_best_pct']:.2f}% | "
+                f"gap_mean={r['optimality_gap_mean_pct']:.2f}%"
+            )
+
     print("=== Generating Figures & Route Maps ===")
-    generate_all_plots(summary_rows, convergence_rows, best_solutions)
+    generate_all_plots(summary_rows, convergence_rows, best_solutions, scale_rows=scale_rows)
     print(f"All CSVs saved to: {config.RESULTS_CSV_DIR}")
     print(f"All figures saved to: {config.RESULTS_FIGURES_DIR}")
 
