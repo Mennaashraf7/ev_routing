@@ -53,7 +53,8 @@ def _build_run_row(instance_seed, algorithm, run_id, run_seed, eval_result,
 
 
 def run_main_experiments(seeds=None, num_runs=None, base_seed=None, ga_params=None,
-                         ma_params=None, ls_params=None, eval_budget=6000):
+                         ma_params=None, ls_params=None, eval_budget=6000,
+                         ga_ma_out=None):
     seeds = seeds or config.INSTANCE_RANDOM_SEEDS
     num_runs = num_runs if num_runs is not None else config.EXPERIMENT_RUNS_PER_INSTANCE
     base = _resolve_base_seed(base_seed)
@@ -197,6 +198,9 @@ def run_main_experiments(seeds=None, num_runs=None, base_seed=None, ga_params=No
             record_visits=True,
             count_evaluation=False,
         )
+
+        if ga_ma_out is not None:
+            ga_ma_out[inst_seed] = (inst, best_ga_res, best_ma_res)
 
         candidates = [
             ("NN", nn_res),
@@ -493,7 +497,7 @@ def run_scalability_50_customers(num_runs=5, base_seed=None):
     base = _resolve_base_seed(base_seed)
     depot, all_customers = load_customers()
     all_stations = load_charging_stations()
-    rng = random.Random(50)
+    rng = random.Random()
     selected = sorted(rng.sample(all_customers, 50), key=lambda c: c.customer_id)
     inst_50 = ProblemInstance(
         customers=tuple(selected),
@@ -552,7 +556,7 @@ def run_small_instance_exact_check(customer_counts=(6, 8), max_vehicles=3, num_r
 
     try:
         for n_customers in customer_counts:
-            rng = random.Random(42)
+            rng = random.Random()
             selected = sorted(rng.sample(all_customers, n_customers), key=lambda c: c.customer_id)
             small_inst = ProblemInstance(
                 customers=tuple(selected),
@@ -749,11 +753,18 @@ def _plot_metric_bar(summary_rows, mean_key, std_key, ylabel, title, filename):
     plt.close(fig)
 
 
-def plot_convergence_curves(convergence_rows):
-    if not convergence_rows:
+def plot_convergence_curves(convergence_rows=None):
+    if convergence_rows:
+        df = pd.DataFrame(convergence_rows)
+    else:
+        csv_path = config.RESULTS_CSV_DIR / "convergence_history.csv"
+        if not csv_path.exists():
+            return
+        df = pd.read_csv(csv_path)
+
+    if df.empty:
         return
 
-    df = pd.DataFrame(convergence_rows)
     fig, ax = plt.subplots(figsize=(9, 5))
     styles = {
         ("GA", "best_fitness"): ("#e67e22", "-", "GA Best Fitness"),
@@ -779,9 +790,89 @@ def plot_convergence_curves(convergence_rows):
     plt.close(fig)
 
 
-def plot_route_map(instance, eval_result, filename, algo_name="Best"):
-    fig, ax = plt.subplots(figsize=(8, 8))
+def plot_separate_ga_ma_generations(convergence_rows=None):
+    """
+    Generate separate plots of GA and MA performances across generations
+    (Fitness progression + Cost reduction across generations).
+    """
+    if convergence_rows:
+        df = pd.DataFrame(convergence_rows)
+    else:
+        csv_path = config.RESULTS_CSV_DIR / "convergence_history.csv"
+        if not csv_path.exists():
+            return
+        df = pd.read_csv(csv_path)
 
+    if df.empty:
+        return
+
+    specs = [
+        ("GA", "#e67e22", "Genetic Algorithm (GA)", "ga_performance_across_generations.png"),
+        ("MA", "#27ae60", "Memetic Algorithm (MA)", "ma_performance_across_generations.png"),
+    ]
+
+    for algo, color, full_name, filename in specs:
+        sub = df[df["algorithm"] == algo].copy()
+        if sub.empty:
+            continue
+
+        if "best_cost" not in sub.columns:
+            sub["best_cost"] = (1.0 / sub["best_fitness"].clip(lower=1e-12)) - 1.0
+
+        best_fit_mean = sub.groupby("generation")["best_fitness"].mean().sort_index()
+        best_fit_std = sub.groupby("generation")["best_fitness"].std().fillna(0.0).sort_index()
+        avg_fit_mean = sub.groupby("generation")["avg_fitness"].mean().sort_index()
+        avg_fit_std = sub.groupby("generation")["avg_fitness"].std().fillna(0.0).sort_index()
+
+        cost_mean = sub.groupby("generation")["best_cost"].mean().sort_index()
+        cost_std = sub.groupby("generation")["best_cost"].std().fillna(0.0).sort_index()
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.8))
+
+        gens = best_fit_mean.index
+        ax1.plot(gens, best_fit_mean.values, color=color, linewidth=2.2, label=f"{algo} Best Fitness")
+        ax1.fill_between(
+            gens,
+            best_fit_mean.values - best_fit_std.values,
+            best_fit_mean.values + best_fit_std.values,
+            color=color,
+            alpha=0.18,
+        )
+        ax1.plot(gens, avg_fit_mean.values, color="#34495e", linestyle="--", linewidth=1.8, label=f"{algo} Average Fitness")
+        ax1.fill_between(
+            gens,
+            avg_fit_mean.values - avg_fit_std.values,
+            avg_fit_mean.values + avg_fit_std.values,
+            color="#34495e",
+            alpha=0.10,
+        )
+        ax1.set_xlabel("Generation")
+        ax1.set_ylabel("Fitness  1 / (1 + Cost)")
+        ax1.set_title(f"{full_name}: Fitness Across Generations")
+        ax1.legend()
+        ax1.grid(True, linestyle="--", alpha=0.4)
+
+        ax2.plot(gens, cost_mean.values, color=color, linewidth=2.2, label=f"{algo} Best Normalized Cost")
+        ax2.fill_between(
+            gens,
+            (cost_mean.values - cost_std.values).clip(min=0.0),
+            cost_mean.values + cost_std.values,
+            color=color,
+            alpha=0.18,
+        )
+        ax2.set_xlabel("Generation")
+        ax2.set_ylabel("Normalized Total Cost (Lower is Better)")
+        ax2.set_title(f"{full_name}: Cost Reduction Across Generations")
+        ax2.legend()
+        ax2.grid(True, linestyle="--", alpha=0.4)
+
+        fig.suptitle(f"{full_name} Performance Trajectory Across Generations", fontsize=13, y=1.02)
+        fig.tight_layout()
+        fig.savefig(config.RESULTS_FIGURES_DIR / filename, dpi=200, bbox_inches="tight")
+        plt.close(fig)
+
+
+def _draw_routes_on_axis(ax, instance, eval_result, title):
     coords = {instance.depot.customer_id: (instance.depot.x, instance.depot.y)}
     for c in instance.customers:
         coords[c.customer_id] = (c.x, c.y)
@@ -830,14 +921,223 @@ def plot_route_map(instance, eval_result, filename, algo_name="Best"):
 
     ax.set_xlabel("X Coordinate")
     ax.set_ylabel("Y Coordinate")
-    ax.set_title(
+    ax.set_title(title, fontsize=10.5)
+    ax.legend(loc="best", fontsize=7.5)
+    ax.grid(True, linestyle="--", alpha=0.4)
+
+
+def plot_route_map(instance, eval_result, filename, algo_name="Best"):
+    fig, ax = plt.subplots(figsize=(8, 8))
+    title = (
         f"Best {algo_name} Routes (Seed {instance.seed}) | "
         f"Cost={eval_result.cost:.4f}, Feasible={eval_result.feasible}"
     )
+    _draw_routes_on_axis(ax, instance, eval_result, title)
     ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left", fontsize=8)
-    ax.grid(True, linestyle="--", alpha=0.4)
     fig.tight_layout()
     fig.savefig(config.RESULTS_FIGURES_DIR / filename, dpi=200)
+    plt.close(fig)
+
+
+def plot_ga_ma_route_comparison(instance, ga_eval, ma_eval, filename):
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 7))
+    ga_title = (
+        f"GA Best Routes (Seed {instance.seed})\n"
+        f"Cost={ga_eval.cost:.4f} | Dist={ga_eval.distance:.1f} | "
+        f"Energy={ga_eval.energy:.1f} | Vehicles={len(ga_eval.routes)}"
+    )
+    ma_title = (
+        f"MA Best Routes (Seed {instance.seed})\n"
+        f"Cost={ma_eval.cost:.4f} | Dist={ma_eval.distance:.1f} | "
+        f"Energy={ma_eval.energy:.1f} | Vehicles={len(ma_eval.routes)}"
+    )
+    _draw_routes_on_axis(ax1, instance, ga_eval, ga_title)
+    _draw_routes_on_axis(ax2, instance, ma_eval, ma_title)
+    fig.suptitle(f"Side-by-Side Route Comparison: GA vs. MA (Instance Seed {instance.seed})", fontsize=13)
+    fig.tight_layout()
+    fig.savefig(config.RESULTS_FIGURES_DIR / filename, dpi=200)
+    plt.close(fig)
+
+
+def plot_ga_vs_ma_overall(raw_rows=None):
+    """
+    Comprehensive 4-panel overall performance comparison between GA and MA:
+      1) Normalized multi-metric comparison (Cost, Distance, Energy, Charging Time; GA = 100%)
+      2) Per-instance mean cost comparison across all test instances
+      3) Head-to-head win rate across all paired runs + Wilcoxon p-value
+      4) Summary cost metrics (Mean, Median, Best) & runtime trade-off
+    """
+    if raw_rows:
+        df = pd.DataFrame(raw_rows)
+    else:
+        csv_path = config.RESULTS_CSV_DIR / "raw_runs.csv"
+        if not csv_path.exists():
+            return
+        df = pd.read_csv(csv_path)
+
+    if df.empty:
+        return
+
+    ga_sub = df[df["algorithm"] == "GA"]
+    ma_sub = df[df["algorithm"] == "MA"]
+    if ga_sub.empty or ma_sub.empty:
+        return
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    ga_color = "#e67e22"
+    ma_color = "#27ae60"
+
+    # --- Panel 1: Multi-metric normalized comparison (GA = 100%) ---
+    ax1 = axes[0, 0]
+    metrics_info = [
+        ("cost", "Total Cost", "{:.4f}"),
+        ("distance", "Distance", "{:.1f}"),
+        ("energy", "Energy", "{:.1f}"),
+        ("charging_time", "Charging Time", "{:.1f}"),
+    ]
+    metric_labels = [m[1] for m in metrics_info]
+    ga_pcts, ma_pcts = [], []
+    ga_raw_txt, ma_raw_txt = [], []
+
+    for col, _, fmt in metrics_info:
+        g_val = float(ga_sub[col].mean())
+        m_val = float(ma_sub[col].mean())
+        ga_pcts.append(100.0)
+        ma_pcts.append((m_val / g_val * 100.0) if g_val > 0 else 100.0)
+        ga_raw_txt.append(fmt.format(g_val))
+        ma_raw_txt.append(fmt.format(m_val))
+
+    x = list(range(len(metric_labels)))
+    w = 0.36
+    b1 = ax1.bar([i - w / 2 for i in x], ga_pcts, width=w, color=ga_color, alpha=0.9, label="GA (Baseline = 100%)")
+    b2 = ax1.bar([i + w / 2 for i in x], ma_pcts, width=w, color=ma_color, alpha=0.9, label="MA (% of GA)")
+    ax1.axhline(100.0, color="#7f8c8d", linestyle="--", linewidth=1.2)
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(metric_labels)
+    ax1.set_ylabel("Relative Metric Value (% of GA — Lower is Better)")
+    ax1.set_title("1. Multi-Metric Overall Performance (GA vs. MA)")
+    ax1.set_ylim(0, max(max(ga_pcts), max(ma_pcts)) * 1.22)
+    ax1.legend()
+    ax1.grid(axis="y", linestyle="--", alpha=0.4)
+
+    for bar, raw_s in zip(b1, ga_raw_txt):
+        ax1.text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + 1.8,
+                 f"{raw_s}\n(100%)", ha="center", va="bottom", fontsize=8)
+    for bar, pct, raw_s in zip(b2, ma_pcts, ma_raw_txt):
+        ax1.text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + 1.8,
+                 f"{raw_s}\n({pct:.1f}%)", ha="center", va="bottom", fontsize=8, fontweight="bold")
+
+    # --- Panel 2: Per-Instance Mean Cost Comparison ---
+    ax2 = axes[0, 1]
+    seeds = sorted(df["instance_seed"].unique())
+    ga_inst_means = [float(ga_sub[ga_sub["instance_seed"] == s]["cost"].mean()) for s in seeds]
+    ma_inst_means = [float(ma_sub[ma_sub["instance_seed"] == s]["cost"].mean()) for s in seeds]
+    ga_inst_stds = [
+        float(ga_sub[ga_sub["instance_seed"] == s]["cost"].std())
+        if len(ga_sub[ga_sub["instance_seed"] == s]) > 1 else 0.0
+        for s in seeds
+    ]
+    ma_inst_stds = [
+        float(ma_sub[ma_sub["instance_seed"] == s]["cost"].std())
+        if len(ma_sub[ma_sub["instance_seed"] == s]) > 1 else 0.0
+        for s in seeds
+    ]
+
+    x2 = list(range(len(seeds)))
+    b2_ga = ax2.bar([i - w / 2 for i in x2], ga_inst_means, yerr=ga_inst_stds, capsize=4,
+                    width=w, color=ga_color, alpha=0.9, label="GA Mean Cost")
+    b2_ma = ax2.bar([i + w / 2 for i in x2], ma_inst_means, yerr=ma_inst_stds, capsize=4,
+                    width=w, color=ma_color, alpha=0.9, label="MA Mean Cost")
+    ax2.set_xticks(x2)
+    ax2.set_xticklabels([f"Seed {s}" for s in seeds])
+    ax2.set_ylabel("Mean Normalized Cost")
+    ax2.set_title("2. Per-Instance Cost Comparison Across All Test Seeds")
+    top2 = max(max(m + s for m, s in zip(ga_inst_means, ga_inst_stds)),
+               max(m + s for m, s in zip(ma_inst_means, ma_inst_stds)))
+    ax2.set_ylim(0, top2 * 1.18)
+    ax2.legend()
+    ax2.grid(axis="y", linestyle="--", alpha=0.4)
+    for bar, val, std in zip(b2_ga, ga_inst_means, ga_inst_stds):
+        ax2.text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + std + top2 * 0.015,
+                 f"{val:.3f}", ha="center", va="bottom", fontsize=7.5)
+    for bar, val, std in zip(b2_ma, ma_inst_means, ma_inst_stds):
+        ax2.text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + std + top2 * 0.015,
+                 f"{val:.3f}", ha="center", va="bottom", fontsize=7.5)
+
+    # --- Panel 3: Head-to-Head Win Rate Across All Paired Runs ---
+    ax3 = axes[1, 0]
+    ga_paired = ga_sub.set_index(["instance_seed", "run_id"])
+    ma_paired = ma_sub.set_index(["instance_seed", "run_id"])
+    common_idx = ga_paired.index.intersection(ma_paired.index)
+
+    ma_wins, ties, ga_wins = 0, 0, 0
+    for idx in common_idx:
+        g_c = float(ga_paired.loc[idx, "cost"])
+        m_c = float(ma_paired.loc[idx, "cost"])
+        if m_c < g_c - 1e-6:
+            ma_wins += 1
+        elif g_c < m_c - 1e-6:
+            ga_wins += 1
+        else:
+            ties += 1
+
+    total_paired = max(len(common_idx), 1)
+    win_labels = ["MA Wins", "Ties", "GA Wins"]
+    win_counts = [ma_wins, ties, ga_wins]
+    win_pcts = [c / total_paired * 100.0 for c in win_counts]
+    win_colors = [ma_color, "#95a5a6", ga_color]
+
+    b3 = ax3.bar(win_labels, win_pcts, color=win_colors, width=0.5, alpha=0.9)
+    ax3.set_ylabel("Percentage of Paired Runs (%)")
+    _, p_val = _wilcoxon_test(
+        ga_paired.loc[common_idx, "cost"].tolist(),
+        ma_paired.loc[common_idx, "cost"].tolist(),
+    ) if len(common_idx) > 0 else (0.0, 1.0)
+    ax3.set_title(f"3. Head-to-Head Win Rate ({len(common_idx)} Paired Runs | Wilcoxon p={p_val:.2e})")
+    ax3.set_ylim(0, 118)
+    ax3.grid(axis="y", linestyle="--", alpha=0.4)
+    for bar, pct, cnt in zip(b3, win_pcts, win_counts):
+        ax3.text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + 2.5,
+                 f"{pct:.1f}%\n({cnt}/{len(common_idx)})", ha="center", va="bottom", fontsize=9)
+
+    # --- Panel 4: Overall Cost Statistics & Execution Time ---
+    ax4 = axes[1, 1]
+    stat_labels = ["Mean Cost", "Median Cost", "Best Cost"]
+    ga_stats = [
+        float(ga_sub["cost"].mean()),
+        float(ga_sub["cost"].median()),
+        float(ga_sub["cost"].min()),
+    ]
+    ma_stats = [
+        float(ma_sub["cost"].mean()),
+        float(ma_sub["cost"].median()),
+        float(ma_sub["cost"].min()),
+    ]
+    x4 = list(range(len(stat_labels)))
+    b4_ga = ax4.bar([i - w / 2 for i in x4], ga_stats, width=w, color=ga_color, alpha=0.9,
+                    label=f"GA (Avg Time = {ga_sub['runtime'].mean():.2f}s)")
+    b4_ma = ax4.bar([i + w / 2 for i in x4], ma_stats, width=w, color=ma_color, alpha=0.9,
+                    label=f"MA (Avg Time = {ma_sub['runtime'].mean():.2f}s)")
+    ax4.set_xticks(x4)
+    ax4.set_xticklabels(stat_labels)
+    ax4.set_ylabel("Normalized Total Cost (Lower is Better)")
+    improv_pct = (ga_stats[0] - ma_stats[0]) / ga_stats[0] * 100.0 if ga_stats[0] > 0 else 0.0
+    ax4.set_title(f"4. Overall Cost Summary (MA Mean Improvement = {improv_pct:.2f}%)")
+    top4 = max(max(ga_stats), max(ma_stats))
+    ax4.set_ylim(0, top4 * 1.22)
+    ax4.legend()
+    ax4.grid(axis="y", linestyle="--", alpha=0.4)
+    for bar, val in zip(b4_ga, ga_stats):
+        ax4.text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + top4 * 0.015,
+                 f"{val:.4f}", ha="center", va="bottom", fontsize=8.5)
+    for bar, val in zip(b4_ma, ma_stats):
+        ax4.text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + top4 * 0.015,
+                 f"{val:.4f}", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+
+    fig.suptitle("Comprehensive Overall Performance Comparison: Genetic Algorithm (GA) vs. Memetic Algorithm (MA)",
+                 fontsize=14, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(config.RESULTS_FIGURES_DIR / "ga_vs_ma_overall_comparison.png", dpi=200)
     plt.close(fig)
 
 
@@ -987,7 +1287,283 @@ def plot_lateness_comparison(summary_rows, scale_rows=None):
     plt.close(fig)
 
 
-def generate_all_plots(summary_rows, convergence_rows, best_solutions, scale_rows=None):
+def plot_equal_budget_comparison(eb_rows=None):
+    if eb_rows:
+        df = pd.DataFrame(eb_rows)
+    else:
+        csv_path = config.RESULTS_CSV_DIR / "equal_budget_comparison.csv"
+        if not csv_path.exists():
+            return
+        df = pd.read_csv(csv_path)
+
+    if df.empty:
+        return
+
+    order = ["GA_EqualBudget", "MA_EqualBudget"]
+    labels = ["GA (3000 Evals)", "MA (3000 Evals)"]
+    colors = ["#e67e22", "#27ae60"]
+
+    means, stds, evals = [], [], []
+    for a in order:
+        sub = df[df["algorithm"] == a]
+        means.append(float(sub["cost"].mean()) if not sub.empty else 0.0)
+        stds.append(float(sub["cost"].std()) if len(sub) > 1 else 0.0)
+        evals.append(float(sub["evaluations"].mean()) if not sub.empty else 0.0)
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.8))
+
+    bars1 = ax1.bar(labels, means, yerr=stds, capsize=6, color=colors, width=0.5, alpha=0.9)
+    ax1.set_ylabel("Mean Normalized Cost")
+    ax1.set_title("Solution Quality Under Equal Evaluation Budget")
+    ax1.grid(axis="y", linestyle="--", alpha=0.4)
+    top1 = max((m + s for m, s in zip(means, stds)), default=0.0)
+    if top1 == 0.0:
+        ax1.set_ylim(0, 1.0)
+        off1 = 0.02
+    else:
+        ax1.set_ylim(0, top1 * 1.18)
+        off1 = top1 * 0.02
+    for bar, val, std in zip(bars1, means, stds):
+        ax1.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height() + std + off1,
+            f"{val:.4f}",
+            ha="center",
+            va="bottom",
+            fontsize=9.5,
+        )
+
+    bars2 = ax2.bar(labels, evals, color=colors, width=0.5, alpha=0.9)
+    ax2.set_ylabel("Mean Function Evaluations Used")
+    ax2.set_title("Actual Evaluations Consumed (Budget = 3000)")
+    ax2.grid(axis="y", linestyle="--", alpha=0.4)
+    top2 = max(evals, default=0.0)
+    if top2 == 0.0:
+        ax2.set_ylim(0, 1.0)
+        off2 = 0.02
+    else:
+        ax2.set_ylim(0, top2 * 1.18)
+        off2 = top2 * 0.02
+    for bar, val in zip(bars2, evals):
+        ax2.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height() + off2,
+            f"{val:.0f}",
+            ha="center",
+            va="bottom",
+            fontsize=9.5,
+        )
+
+    fig.tight_layout()
+    fig.savefig(config.RESULTS_FIGURES_DIR / "equal_budget_comparison.png", dpi=200)
+    plt.close(fig)
+
+
+def plot_parameter_study(param_rows=None):
+    if param_rows:
+        df = pd.DataFrame(param_rows)
+    else:
+        csv_path = config.RESULTS_CSV_DIR / "parameter_study.csv"
+        if not csv_path.exists():
+            return
+        df = pd.read_csv(csv_path)
+
+    if df.empty:
+        return
+
+    groups = [
+        ("Population Size", ["MA_pop_size=30", "MA_pop_size=50", "MA_pop_size=80"], ["30", "50", "80"], "#2980b9"),
+        ("Mutation Probability", ["MA_mut_prob=0.05", "MA_mut_prob=0.10", "MA_mut_prob=0.25"], ["0.05", "0.10", "0.25"], "#8e44ad"),
+        ("Local Search Fraction", ["MA_ls_frac=0.10", "MA_ls_frac=0.20", "MA_ls_frac=0.40"], ["0.10", "0.20", "0.40"], "#27ae60"),
+    ]
+
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4.6))
+    for ax, (title, algos, xlabels, color) in zip(axes, groups):
+        means, stds = [], []
+        for a in algos:
+            sub = df[df["algorithm"] == a]
+            means.append(float(sub["cost"].mean()) if not sub.empty else 0.0)
+            stds.append(float(sub["cost"].std()) if len(sub) > 1 else 0.0)
+
+        bars = ax.bar(xlabels, means, yerr=stds, capsize=5, color=color, width=0.55, alpha=0.9)
+        ax.set_title(title)
+        ax.set_ylabel("Mean Normalized Cost")
+        ax.grid(axis="y", linestyle="--", alpha=0.4)
+        top = max((m + s for m, s in zip(means, stds)), default=0.0)
+        if top == 0.0:
+            ax.set_ylim(0, 1.0)
+            off = 0.02
+        else:
+            ax.set_ylim(0, top * 1.18)
+            off = top * 0.02
+        for bar, val, std in zip(bars, means, stds):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                bar.get_height() + std + off,
+                f"{val:.4f}",
+                ha="center",
+                va="bottom",
+                fontsize=9,
+            )
+
+    fig.suptitle("MA Hyperparameter Sensitivity Study", fontsize=13, y=1.02)
+    fig.tight_layout()
+    fig.savefig(config.RESULTS_FIGURES_DIR / "parameter_study.png", dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+
+def plot_ablation_study(ablation_rows=None):
+    if ablation_rows:
+        df = pd.DataFrame(ablation_rows)
+    else:
+        csv_path = config.RESULTS_CSV_DIR / "ablation_study.csv"
+        if not csv_path.exists():
+            return
+        df = pd.read_csv(csv_path)
+
+    if df.empty:
+        return
+
+    order = ["Full_MA", "No_Elitism", "No_Charging_Mutation", "No_Local_Search_GA"]
+    labels = ["Full MA", "No Elitism", "No Charging\nMutation", "No Local Search\n(Pure GA)"]
+    colors = ["#27ae60", "#e74c3c", "#f39c12", "#e67e22"]
+
+    means, stds = [], []
+    for a in order:
+        sub = df[df["algorithm"] == a]
+        means.append(float(sub["cost"].mean()) if not sub.empty else 0.0)
+        stds.append(float(sub["cost"].std()) if len(sub) > 1 else 0.0)
+
+    fig, ax = plt.subplots(figsize=(8.5, 5))
+    bars = ax.bar(labels, means, yerr=stds, capsize=5, color=colors, width=0.55, alpha=0.9)
+    ax.set_ylabel("Mean Normalized Cost (Lower is Better)")
+    ax.set_title("Ablation Study: Contribution of Each MA Component")
+    ax.grid(axis="y", linestyle="--", alpha=0.4)
+    top = max((m + s for m, s in zip(means, stds)), default=0.0)
+    if top == 0.0:
+        ax.set_ylim(0, 1.0)
+        off = 0.02
+    else:
+        ax.set_ylim(0, top * 1.16)
+        off = top * 0.02
+    for bar, val, std in zip(bars, means, stds):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height() + std + off,
+            f"{val:.4f}",
+            ha="center",
+            va="bottom",
+            fontsize=9,
+        )
+
+    fig.tight_layout()
+    fig.savefig(config.RESULTS_FIGURES_DIR / "ablation_study.png", dpi=200)
+    plt.close(fig)
+
+
+def plot_scalability_50_comparison(scale_rows=None):
+    if scale_rows:
+        df = pd.DataFrame(scale_rows)
+    else:
+        csv_path = config.RESULTS_CSV_DIR / "scalability_50.csv"
+        if not csv_path.exists():
+            return
+        df = pd.read_csv(csv_path)
+
+    if df.empty:
+        return
+
+    order = ["NN_50", "Greedy_50", "CW_50", "GA_50", "MA_50"]
+    labels = ["NN", "Greedy", "CW", "GA", "MA"]
+    colors = ["#7f8c8d", "#2980b9", "#8e44ad", "#e67e22", "#27ae60"]
+
+    costs, stds, sat_rates, sat_stds = [], [], [], []
+    total_customers = 50.0
+    for a in order:
+        sub = df[df["algorithm"] == a]
+        costs.append(float(sub["cost"].mean()) if not sub.empty else 0.0)
+        stds.append(float(sub["cost"].std()) if len(sub) > 1 else 0.0)
+        if not sub.empty and "late_customers" in sub.columns:
+            rates = ((total_customers - sub["late_customers"]).clip(lower=0.0) / total_customers) * 100.0
+            sat_rates.append(float(rates.mean()))
+            sat_stds.append(float(rates.std()) if len(rates) > 1 else 0.0)
+        else:
+            sat_rates.append(0.0)
+            sat_stds.append(0.0)
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5))
+
+    bars1 = ax1.bar(labels, costs, yerr=stds, capsize=5, color=colors, alpha=0.9)
+    ax1.set_ylabel("Normalized Penalty-Adjusted Cost")
+    ax1.set_title("Total Cost Under High Load (50 Customers, 8 Vehicles)")
+    ax1.grid(axis="y", linestyle="--", alpha=0.4)
+    top1 = max((m + s for m, s in zip(costs, stds)), default=0.0)
+    ax1.set_ylim(0, (top1 * 1.16) if top1 > 0 else 1.0)
+    off1 = top1 * 0.02 if top1 > 0 else 0.02
+    for bar, val, std in zip(bars1, costs, stds):
+        ax1.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height() + std + off1,
+            f"{val:.2f}",
+            ha="center",
+            va="bottom",
+            fontsize=9,
+        )
+
+    bars2 = ax2.bar(labels, sat_rates, yerr=sat_stds, capsize=5, color=colors, alpha=0.9)
+    ax2.set_ylabel("On-Time Customer Satisfaction (%)")
+    ax2.set_title("Time-Window Satisfaction Rate (50 Customers, 8 Vehicles)")
+    ax2.set_ylim(0, 115)
+    ax2.grid(axis="y", linestyle="--", alpha=0.4)
+    for bar, val, std in zip(bars2, sat_rates, sat_stds):
+        ax2.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            bar.get_height() + std + 2.0,
+            f"{val:.1f}%",
+            ha="center",
+            va="bottom",
+            fontsize=9,
+        )
+
+    fig.tight_layout()
+    fig.savefig(config.RESULTS_FIGURES_DIR / "scalability_50_comparison.png", dpi=200)
+    plt.close(fig)
+
+
+def plot_cost_boxplot(raw_rows=None):
+    if raw_rows:
+        df = pd.DataFrame(raw_rows)
+    else:
+        csv_path = config.RESULTS_CSV_DIR / "raw_runs.csv"
+        if not csv_path.exists():
+            return
+        df = pd.read_csv(csv_path)
+
+    if df.empty:
+        return
+
+    algos = ["NN", "Greedy", "CW", "GA", "MA"]
+    colors = ["#7f8c8d", "#2980b9", "#8e44ad", "#e67e22", "#27ae60"]
+    data = [df[df["algorithm"] == a]["cost"].tolist() for a in algos]
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    bp = ax.boxplot(data, patch_artist=True)
+    ax.set_xticklabels(algos)
+    for patch, color in zip(bp["boxes"], colors):
+        patch.set_facecolor(color)
+        patch.set_alpha(0.75)
+
+    ax.set_ylabel("Normalized Total Cost")
+    ax.set_title("Cost Distribution & Stability Across All Instances and Runs")
+    ax.grid(axis="y", linestyle="--", alpha=0.4)
+    fig.tight_layout()
+    fig.savefig(config.RESULTS_FIGURES_DIR / "cost_boxplot.png", dpi=200)
+    plt.close(fig)
+
+
+def generate_all_plots(summary_rows, convergence_rows, best_solutions,
+                       ga_ma_solutions=None, raw_rows=None, eb_rows=None,
+                       param_rows=None, ablation_rows=None, scale_rows=None):
     _plot_metric_bar(
         summary_rows, "cost_mean", "cost_std",
         "Normalized Total Cost", "Total Cost Comparison",
@@ -1015,11 +1591,30 @@ def generate_all_plots(summary_rows, convergence_rows, best_solutions, scale_row
         "execution_time_comparison.png",
     )
     plot_convergence_curves(convergence_rows)
+    plot_separate_ga_ma_generations(convergence_rows)
+    plot_ga_vs_ma_overall(raw_rows=raw_rows)
+    plot_cost_boxplot(raw_rows=raw_rows)
+    plot_equal_budget_comparison(eb_rows=eb_rows)
+    plot_parameter_study(param_rows=param_rows)
+    plot_ablation_study(ablation_rows=ablation_rows)
+    plot_scalability_50_comparison(scale_rows=scale_rows)
 
     for inst_seed, (inst, best_eval, winner_name) in best_solutions.items():
         plot_route_map(
             inst, best_eval, f"route_map_seed_{inst_seed}.png", algo_name=winner_name
         )
+
+    if ga_ma_solutions:
+        for inst_seed, (inst, ga_eval, ma_eval) in ga_ma_solutions.items():
+            plot_route_map(
+                inst, ga_eval, f"route_map_GA_seed_{inst_seed}.png", algo_name="GA"
+            )
+            plot_route_map(
+                inst, ma_eval, f"route_map_MA_seed_{inst_seed}.png", algo_name="MA"
+            )
+            plot_ga_ma_route_comparison(
+                inst, ga_eval, ma_eval, f"route_comparison_GA_vs_MA_seed_{inst_seed}.png"
+            )
 
 
 def run_all_experiments(num_runs=None, base_seed=None, run_equal_budget=True,
@@ -1047,8 +1642,9 @@ def run_all_experiments(num_runs=None, base_seed=None, run_equal_budget=True,
     )
 
     print("=== 1. Running Main Experiments (NN, Greedy, CW, GA, MA) ===")
+    ga_ma_solutions = {}
     raw_rows, convergence_rows, best_solutions = run_main_experiments(
-        num_runs=num_runs, base_seed=base
+        num_runs=num_runs, base_seed=base, ga_ma_out=ga_ma_solutions
     )
     summary_rows = summarize_results(raw_rows)
     wilcoxon_rows = compute_wilcoxon_comparison(raw_rows)
@@ -1073,6 +1669,7 @@ def run_all_experiments(num_runs=None, base_seed=None, run_equal_budget=True,
     _save_csv(config.RESULTS_CSV_DIR / "wilcoxon_results.csv", wilcoxon_rows)
     _save_csv(config.RESULTS_CSV_DIR / "convergence_history.csv", convergence_rows)
 
+    eb_rows = None
     if run_equal_budget:
         print("=== 2. Running Equal-Budget Comparison (GA vs MA) ===")
         eb_rows = run_equal_budget_experiment(num_runs=min(num_runs, 10), base_seed=base)
@@ -1087,11 +1684,13 @@ def run_all_experiments(num_runs=None, base_seed=None, run_equal_budget=True,
                         f"mean_cost={sub['cost'].mean():.4f} | mean_evals={sub['evaluations'].mean():.1f}"
                     )
 
+    param_rows = None
     if run_param_study:
         print("=== 3. Running Parameter Study ===")
         param_rows = run_parameter_study(num_runs=min(num_runs, 10), base_seed=base)
         _save_csv(config.RESULTS_CSV_DIR / "parameter_study.csv", param_rows)
 
+    ablation_rows = None
     if run_ablation:
         print("=== 4. Running Ablation Study ===")
         ablation_rows = run_ablation_study(num_runs=min(num_runs, 10), base_seed=base)
@@ -1116,7 +1715,17 @@ def run_all_experiments(num_runs=None, base_seed=None, run_equal_budget=True,
             )
 
     print("=== Generating Figures & Route Maps ===")
-    generate_all_plots(summary_rows, convergence_rows, best_solutions, scale_rows=scale_rows)
+    generate_all_plots(
+        summary_rows,
+        convergence_rows,
+        best_solutions,
+        ga_ma_solutions=ga_ma_solutions,
+        raw_rows=raw_rows,
+        eb_rows=eb_rows,
+        param_rows=param_rows,
+        ablation_rows=ablation_rows,
+        scale_rows=scale_rows,
+    )
     print(f"All CSVs saved to: {config.RESULTS_CSV_DIR}")
     print(f"All figures saved to: {config.RESULTS_FIGURES_DIR}")
 
